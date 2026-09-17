@@ -169,8 +169,10 @@ Tasks:
     - Especially advantageous for Parser with its "try and cleanup on non-critical failure" approach.
     - Set a strict & consistent policy on whether common data structures like Type Signatures and Expressions are copied, moved or pointed to accross stages.
 - Separate token symbols from operators into an independent operator abstraction, allowing Integrator/operator logic to stop depending directly on `tokens.h`.
-- Integrator support for multi-dimensional arrays.
-    - Need to be able to expression a multi-dimensional array access expression. Probably requires changes to Parser.
+- Finish initializer-list support end-to-end (integration and later code generation), beyond the parser representation.
+- Integrator support for multi-dimensional array accesses.
+    - Need to be able to express a multi-dimensional array access expression. Probably requires changes to Parser.
+- Support end-of-struct arrays (flexible array members), indicating arbitrary memory used after the struct with no storage allocated inside the structure itself.
 ---
 
  
