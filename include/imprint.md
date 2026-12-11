@@ -8,4 +8,6 @@ vector.h is another header-only mini-library implementing a vector data structur
 
 compiler.h contains the basic CompilerProcess declaration, implemented in compiler.c.
 
+memory.h contains the memory management code shared across the codebase.
+
 The compiler FOLDER contains a set of compiler object / structures declaration files used by one or more stages as input / output.
