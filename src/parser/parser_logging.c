@@ -107,20 +107,18 @@ static void PrintObjNode(struct AST_Node* Node, ui32 Depth)
 		}
 		printf(") ");
 	}
+	printf(">\n");
 
 	if (IsFunc) 
 	{
 		//PrintParamList(&Node->Obj.Func.FirstParam);
 	}
-	else
+	else if (Node->Obj.Var.ArraySizes != NULL)
 	{
-		printf("\n");
-		PrintIndent(Depth);
+		PrintIndent(Depth + 1);
 		printf("ARRAY SIZES:\n");
-		PrintParsedExpression(Node->Obj.Var.ArraySizes, Depth + 1);
+		PrintParsedExpression(Node->Obj.Var.ArraySizes, Depth + 2);
 	}
-
-	printf(">\n");
 
 	if (IsFunc)
 		PrintLabeledNode("BODY", Node->Obj.Func.StatementsBlock, Depth + 1);
@@ -180,7 +178,10 @@ static void PrintParsedExpression(struct Expression* Expression, ui32 Depth)
 		printf("<FUNCTION_CALL: '%s' : ", Expression->FunctionCall.FunctionName.Str);
 		PrintTypeData(&Expression->ResultType.Base);
 		printf(">\n");
-		PrintParsedExpression(Expression->FunctionCall.Params, Depth + 1);
+		// @TODO(Marc): Restore function params parsing. Need to adapt memory model for them first.
+		// Probably just use a chain of obj declaration statements similar to structures.
+		//PrintParsedExpression(Expression->FunctionCall.Params, Depth + 1);
+		break;
 	case EXP_OP_SIZEOF:
 		printf("<SIZE_OF>\n");
 		PrintParsedExpression(Expression->Sizeof.Operand, Depth + 1);
@@ -232,7 +233,8 @@ static void PrintNode(struct AST_Node* Node, ui32 Depth)
 		Next = Node->Obj.Struct.MembersBlock->Statement.Block.FirstStatement;
 		while (Next != NULL)
 		{
-			PrintNode(Next, Depth + 1);
+			ASSERT(Next->Type == AST_NODE_STATEMENT_OBJ_DEC);
+			PrintNode(Next->Statement.ObjectDeclaration.Object, Depth + 1);
 			Next = Next->Statement.Next;
 		}
 		break;
@@ -251,7 +253,8 @@ static void PrintNode(struct AST_Node* Node, ui32 Depth)
 		break;
 	case AST_NODE_STATEMENT_CONTROL:
 		printf("<%s>\n", Keyword_ToString(Node->Statement.Control.Keyword));
-		PrintParsedExpression(Node->Statement.Control.Expression, Depth + 1);
+		if (Node->Statement.Control.Expression != NULL && Node->Statement.Control.Expression->Type != EXP_NOP)
+			PrintParsedExpression(Node->Statement.Control.Expression, Depth + 1);
 		break;
 	case AST_NODE_STATEMENT_BLOCK:
 		printf("<BLOCK>\n");
@@ -261,6 +264,7 @@ static void PrintNode(struct AST_Node* Node, ui32 Depth)
 			PrintNode(Next, Depth + 1);
 			Next = Next->Statement.Next;
 		}
+		PrintIndent(Depth);
 		printf("</BLOCK>\n");
 		break;
 	case AST_NODE_STATEMENT_IF:
@@ -284,12 +288,7 @@ static void PrintNode(struct AST_Node* Node, ui32 Depth)
 		break;
 	case AST_NODE_STATEMENT_OBJ_DEC:
 		printf("<OBJ_DEC>\n");
-		Next = Node->Statement.ObjectDeclaration.Object;
-		while (Next != NULL && Next->Type == AST_NODE_STATEMENT_OBJ_DEC)
-		{
-			PrintNode(Node, Depth + 1);
-			Node = Node->Statement.Next;
-		}
+		PrintNode(Node->Statement.ObjectDeclaration.Object, Depth + 1);
 		break;
 	default:
 		printf("<UNKNOWN NODE TYPE>\n");
