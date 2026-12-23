@@ -27,6 +27,8 @@ struct CharBufferReader_ANSI
 	ui32 _CurrentOffset;
 };
 
+struct String_ANSI;
+
 struct CharBufferReader_ANSI CreateBufferReader_ANSI(struct CharBuffer_ANSI* SourceBuffer);
 struct CharBufferReader_ANSI OpenNestedBufferReader_ANSI(struct CharBufferReader_ANSI* Parent);
 void CloseNestedBufferReader_ANSI(struct CharBufferReader_ANSI* NestedReader, struct CharBufferReader_ANSI* Parent, i32 Apply);
@@ -365,6 +367,7 @@ struct String_ANSI String_CreateFormatV_ANSI(const char* StrFormat, va_list args
 }
 
 // Allocates a new ANSI String of exactly correct size and content from the given start format string and parameters.
+// @TODO(Marc): Convert String system to work with memory arenas as well.
 struct String_ANSI String_CreateFormat_ANSI(const char* StrFormat, ...)
 {
 	ASSERT(StrFormat != NULL);

@@ -34,139 +34,17 @@ ui32 Parser_GetLastTokenBufferLoc(struct ParserProcess* Parser)
 	return ((struct Token*)Vector_GetPtr(Parser->SourceTokens, Parser->SourceTokens->Size - 1))->BufferLocation;
 }
 
-struct AST_Node* AllocASTNode(enum AST_NODE_TYPE NodeType)
+struct AST_Node* AllocASTNode(struct MemArena* Container, enum AST_NODE_TYPE NodeType)
 {
-	struct AST_Node* NewNode = calloc(1, sizeof(struct AST_Node));
+	struct AST_Node* NewNode = MemArena_Alloc(Container, sizeof(struct AST_Node), alignof(struct AST_Node));
 	ASSERT(NewNode != NULL);
+	*NewNode = (const struct AST_Node){ 0 };
 
 	NewNode->Type = NodeType;
 	return NewNode;
 }
 
-void FreeExpressionVector(struct Vector* Expressions);
-void FreeExpression(struct Expression* Expression)
-{
-	if (Expression == NULL) return;
-
-	FreeTypeSignature(Expression->ResultType);
-
-	switch (Expression->Type)
-	{
-	case EXP_OP:
-		FreeExpression(Expression->Op.LeftOperand);
-		FreeExpression(Expression->Op.RightOperand);
-		break;
-	case EXP_VAR_ACCESS:
-		String_Free_ANSI(&Expression->Variable.Name);
-		break;
-	case EXP_FUNC_CALL:
-		String_Free_ANSI(&Expression->FunctionCall.FunctionName);
-		FreeExpressionVector(&Expression->FunctionCall.Params);
-		break;
-	case EXP_LITERAL_STRING:
-		String_Free_ANSI(&Expression->Literal.String);
-		break;
-	case EXP_OP_CAST:
-		FreeExpression(Expression->Cast.Operand);
-		FreeTypeSignature(Expression->ResultType);
-		break;
-	case EXP_OP_SIZEOF:
-		FreeExpression(Expression->Sizeof.Operand);
-		break;
-	}
-}
-
-void FreeExpressionVector(struct Vector* Expressions)
-{
-	if (Expressions == NULL) return;
-
-	for (int i = 0; i < Expressions->Size; i++)
-	{
-		FreeExpression(Vector_GetValueAt(*Expressions, struct Expression*, i));
-	}
-}
-
-// Frees a node and its children recursively.
-void FreeASTNode(struct AST_Node* Node)
-{
-	if (Node == NULL) return;
-
-	switch (Node->Type)
-	{
-	default:
-		break;
-	case AST_NODE_EXPRESSION:
-		FreeExpression(Node->Expression);
-		break;
-	case AST_NODE_OBJ_VAR:
-		String_Free_ANSI(&Node->Obj.Name);
-		FreeTypeSignature(Node->Obj.TypeSignature);
-		if (Node->Obj.Var.InitIsInitializerList)
-			FreeExpressionVector(&Node->Obj.Var.Initializer.List);
-		else
-			FreeExpression(Node->Obj.Var.Initializer.Expression);
-		FreeExpressionVector(&Node->Obj.Var.ArraySizes);
-		break;
-	case AST_NODE_OBJ_FUNC:
-		String_Free_ANSI(&Node->Obj.Name);
-		FreeTypeSignature(Node->Obj.TypeSignature);
-		FreeASTNodeVector(&Node->Obj.Func.Params);
-		FreeASTNode(Node->Obj.Func.StatementsBlock);	
-		break;
-	case AST_NODE_OBJ_STRUCT:
-		FreeTypeSignature(Node->Obj.TypeSignature);
-		FreeASTNodeVector(&Node->Obj.Struct.Members);
-		break;
-	case AST_NODE_OBJ_ENUM:
-		FreeTypeSignature(Node->Obj.TypeSignature);
-		FreeASTNodeVector(&Node->Obj.Enum.Members);
-		break;
-	case AST_NODE_STATEMENT_EXP:
-		FreeASTNode(Node->Statement.Expression);
-		break;
-	case AST_NODE_STATEMENT_CONTROL:
-		FreeExpression(Node->Statement.Control.Expression);
-		break;
-	case AST_NODE_STATEMENT_IF:
-		FreeASTNode(Node->Statement.If.EntryCondition);
-		FreeASTNode(Node->Statement.If.ExecStatement);
-		FreeASTNode(Node->Statement.If.ExecStatement_Else);
-		break;
-	case AST_NODE_STATEMENT_WHILE:
-		FreeASTNode(Node->Statement.While.EntryCondition);
-		FreeASTNode(Node->Statement.While.ExecStatement);
-		FreeASTNode(Node->Statement.While.LoopCondition);
-		break;
-	case AST_NODE_STATEMENT_FOR:
-		FreeASTNode(Node->Statement.For.InitExpression);
-		FreeASTNode(Node->Statement.For.LoopCondition);
-		FreeASTNode(Node->Statement.For.PostLoopExpression);
-		FreeASTNode(Node->Statement.For.ExecStatement);
-		break;
-	case AST_NODE_STATEMENT_BLOCK:
-		FreeASTNodeVector(&Node->Statement.Block.Statements);
-		break;
-	case AST_NODE_STATEMENT_OBJ_DEC:
-		FreeASTNodeVector(&Node->Statement.ObjectDeclaration.Objects);
-		break;
-	}
-
-	free(Node);
-}
-
-void FreeASTNodeVector(struct Vector* NodeVec)
-{
-	ASSERT(NodeVec != NULL);
-
-	for (int i = 0; i < NodeVec->Size; i++)
-	{
-		FreeASTNode(Vector_GetValueAt(*NodeVec, struct AST_Node*, i));
-	}
-
-	Vector_Destroy(NodeVec);
-}
-
-static ui8 ParseBaseTypeSignature(struct ParserProcess* Parser, struct TypeSignature* OutDatatypeDef)
+static ui8 ParseBaseTypeSignature(struct ParserProcess* Parser, struct TypeBase* OutDatatypeDef)
 {
 	ui32 StartIndex = Parser->TokenIndex;
 
@@ -305,7 +183,7 @@ static ui8 ParseBaseTypeSignature(struct ParserProcess* Parser, struct TypeSigna
 		// If signage keyword is present and next token isn't a primitive type, then the signage alone represents a 32 bits integer.
 		if (NextToken->Type != TOKEN_KEYWORD || !Keyword_IsPrimitiveType(NextToken->Keyword))
 		{
-			*OutDatatypeDef = GetPrimitiveTypeSignature_Int32();
+			*OutDatatypeDef = GetPrimitiveTypeBase_Int32();
 		}
 	}
 
@@ -327,19 +205,19 @@ static ui8 ParseBaseTypeSignature(struct ParserProcess* Parser, struct TypeSigna
 				goto PARSE_FAIL;
 			}
 
-			*OutDatatypeDef = GetPrimitiveTypeSignature_Void();
+			*OutDatatypeDef = GetPrimitiveTypeBase_Void();
 			break;
 		case KEYWORD_CHAR:
-			*OutDatatypeDef = GetPrimitiveTypeSignature_Char();
+			*OutDatatypeDef = GetPrimitiveTypeBase_Char();
 			break;
 		case KEYWORD_SHORT:
-			*OutDatatypeDef = GetPrimitiveTypeSignature_Short();
+			*OutDatatypeDef = GetPrimitiveTypeBase_Short();
 			break;
 		case KEYWORD_INT:
-			*OutDatatypeDef = GetPrimitiveTypeSignature_Int32();
+			*OutDatatypeDef = GetPrimitiveTypeBase_Int32();
 			break;
 		case KEYWORD_LONG:
-			*OutDatatypeDef = GetPrimitiveTypeSignature_Int64();
+			*OutDatatypeDef = GetPrimitiveTypeBase_Int64();
 			break;
 		case KEYWORD_FLOAT:
 			if (SignKeywordPresent)
@@ -347,7 +225,7 @@ static ui8 ParseBaseTypeSignature(struct ParserProcess* Parser, struct TypeSigna
 				Parser_Error(Parser, NextToken->BufferLocation, "Invalid type specifier combination.");
 				goto PARSE_FAIL;
 			}
-			*OutDatatypeDef = GetPrimitiveTypeSignature_Float();
+			*OutDatatypeDef = GetPrimitiveTypeBase_Float();
 			break;
 		case KEYWORD_DOUBLE:
 			if (SignKeywordPresent)
@@ -355,7 +233,7 @@ static ui8 ParseBaseTypeSignature(struct ParserProcess* Parser, struct TypeSigna
 				Parser_Error(Parser, NextToken->BufferLocation, "Invalid type specifier combination.");
 				goto PARSE_FAIL;
 			}
-			*OutDatatypeDef = GetPrimitiveTypeSignature_Double();
+			*OutDatatypeDef = GetPrimitiveTypeBase_Double();
 			break;
 		default:
 			Parser_Error(Parser, NextToken->BufferLocation, "Unexpected keyword.");
@@ -374,7 +252,7 @@ static ui8 ParseBaseTypeSignature(struct ParserProcess* Parser, struct TypeSigna
 			if (NextToken->Type != TOKEN_KEYWORD || NextToken->Keyword != KEYWORD_LONG)
 			{
 				// Retrograde back to INT32. TODO: Handle long double.
-				*OutDatatypeDef = GetPrimitiveTypeSignature_Int32();
+				*OutDatatypeDef = GetPrimitiveTypeBase_Int32();
 			}
 			else
 			{
@@ -436,12 +314,15 @@ void Parser_Error(struct ParserProcess* Parser, ui32 BufferLoc, const char* Form
 void Parser_Run(struct ParserProcess* Parser)
 {
 	ASSERT(Parser->SourceTokens != NULL);
-	ASSERT(Parser->RootNodes != NULL);
 
+	struct AST_RootNode* PrevNode = NULL;
 	while (Parser_PeekToken(Parser) != NULL)
 	{
 		// Check if this "line" of objects is starting with a typedef keyword, in which case all produced objects will be typedefs.
 		// This forbids any initializer but does allow structure / enum definitions.
+
+		// Create new child arena for each iteration.
+		struct MemArena IterationMemory = MemArena_CreateChild(Parser->Memory, sizeof(struct AST_Node));
 
 		ui8 IsTypedef = 0;
 		if (Token_IsKeyword(Parser_PeekToken(Parser), KEYWORD_TYPEDEF))
@@ -452,18 +333,33 @@ void Parser_Run(struct ParserProcess* Parser)
 		}
 
 		// Parse next set of objects from a base type.
-		struct TypeSignature* BaseType = AllocTypeSignature();
-		if (!ParseBaseTypeSignature(Parser, BaseType))
+		struct TypeBase BaseType = { 0 };
+		if (!ParseBaseTypeSignature(Parser, &BaseType))
 		{
 			Parser_Error(Parser, Parser_PeekToken(Parser)->BufferLocation, "Expected type specifier.");
-			FreeTypeSignature(BaseType);
 			break;
 		}
-		if (!ParseNextObjects(Parser, IsTypedef, BaseType, Parser->RootNodes))
+		struct AST_Node* NewRootNode = ParseNextObject(Parser, &IterationMemory, IsTypedef, &BaseType);
+		if (NewRootNode == NULL)
 		{
 			Parser_Error(Parser, Parser_PeekToken(Parser)->BufferLocation, "Expected declaration.");
-			FreeTypeSignature(BaseType);
 			break;
+		}
+
+		struct AST_RootNode* NewRootEntry = MemArena_Alloc(&IterationMemory, sizeof(struct AST_RootNode), 
+			alignof(struct AST_RootNode));
+		*NewRootEntry = (const struct AST_RootNode){ 0 };
+
+		NewRootEntry->Node = NewRootNode;
+		if (PrevNode != NULL)
+		{
+			PrevNode->Next = NewRootEntry;
+			PrevNode = NewRootEntry;
+		}
+		else
+		{
+			PrevNode = NewRootEntry;
+			Parser->FirstRootNode = NewRootEntry;
 		}
 
 		// Stop parsing process on error.

@@ -3,6 +3,7 @@
 #define EXPRESSIONS_INCLUDED
 
 #include "core.h"
+#include "vector.h"
 #include "tokens.h"
 #include "type_signature.h"
 
@@ -222,7 +223,7 @@ struct AST_Node; // Forward declaration so Pre-Integration expressions can refer
 // Any reference to a AST_Node has to be replaced by something else over integration !
 struct Expression
 {
-	struct TypeSignature* ResultType; // Expected return type for this expression.
+	struct TypeSignature ResultType; // Expected return type for this expression.
 	enum EXPRESSION_TYPE Type; // Type of expression.
 	ui32 BufferLocation; // Location of the expression in its source buffer. NOTE: Not sure this really belongs here... Done for the AST_Node -> Expression refactor.
 
@@ -260,7 +261,9 @@ struct Expression
 				struct ProgramSymbol* Symbol; // Function symbol referenced by this expression.
 			};
 
-			struct Vector Params; // Vector of sub-expressions corresponding to expected function parameters.
+			struct Expression* Params[16];	// Buffer of sub-expressions corresponding to expected function parameters.
+											// @TODO(Marc): Make this point to a dynamically-sized memory block.
+			ui8 ParamCount;
 		} FunctionCall;
 
 		// Special expression type referencing a AST Sub-node.
@@ -280,14 +283,12 @@ struct Expression
 
 };
 
-// Frees an expression node / tree.
-// NOTE: Migrate this to a proper "Expressions" file independent from parser.
-void FreeExpression(struct Expression* Expression);
-
-static inline struct Expression* AllocExpression()
+static inline struct Expression* AllocExpression(struct MemArena* Memory)
 {
-	struct Expression* New = calloc(1, sizeof(struct Expression));
+	struct Expression* New = MemArena_Alloc(Memory, sizeof(struct Expression), alignof(struct Expression));
 	ASSERT(New != NULL);
+
+	*New = (const struct Expression){ 0 };
 
 	return New;
 }

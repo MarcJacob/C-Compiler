@@ -5,14 +5,17 @@
 
 #include "compiler/tokens.h"
 
+struct MemArena;
+
 // Main orchestration structure, passed to most tokenizer functions to provide "global" functionality such as error reporting.
 struct TokenizerProcess
 {
 	// Input
 	struct CharBuffer_ANSI* SourceBuffer; // Main input buffer of source code characters.
+	struct MemArena* Memory; // Working memory allocated to the process. Holds the output tokens once done.
 
 	// Output
-	struct Vector* Tokens; // Vector type Token. Main output.
+	struct Vector Tokens; // Vector type Token. Main output within the provided working memory.
 	ui8 HasError; // Whether the tokenizer is currently in an error state.
 	struct
 	{

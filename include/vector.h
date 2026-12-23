@@ -5,79 +5,92 @@
 
 #include "core.h"
 
+#include "memory.h"
+
+// Wrapper around a memory arena for easier (de)allocation of typed items.
 struct Vector
 {
 	ui64 Size;
 
 	ui64 _Capacity;
 	ui8* _Mem;
+	struct MemArena _MemoryProvider; // Wrapped child memory arena.
+
 	ui16 _ItemSize;
+	ui16 _ItemAlign;
 };
 
-// Changes the capacity of the vector and reallocates its memory.
-void Vector_SetCapacity(struct Vector* Vec, ui64 Capacity)
+// Returns whether the vector is currently the tip of its provider arena, allowing it to grow or shrink.
+static inline ui8 Vector_IsArenaTip(struct Vector* Vec)
 {
 	ASSERT(Vec != NULL);
 	ASSERT(Vec->_ItemSize > 0);
 
-	if (Vec->_Capacity == Capacity) return;
+	return (Vec->_Mem + Vec->_Capacity) == (Vec->_Mem + Vec->_MemoryProvider.Size_Allocated);
+}
+
+// Changes capacity of a vector, growing itself within its memory providing arena.
+// Can only be used if vector is the tip of its provider, meaning no other allocations happened on that memory arena tree
+// since the allocation of this vector.
+// Passing a value of 0 will trigger the vector's destruction (along with its managed child arena).
+void Vector_SetCapacity(struct Vector* Vec, ui64 Capacity)
+{
+	ASSERT(Vec != NULL);
+	ASSERT(Vec->_ItemSize > 0);
+	ASSERT(Vector_IsArenaTip(Vec));
 
 	if (Capacity == 0)
 	{
-		if (Vec->_Mem != NULL)
-		{
-			free(Vec->_Mem);
-			Vec->_Mem = NULL;
-		}
+		// Empty out vector and destroy memory provider.
+		MemArena_Free(&Vec->_MemoryProvider);
+		Vec->Size = 0;
 		Vec->_Capacity = 0;
-		return;
-	}
-
-	// Allocate new memory block.
-	ui8* NewMem = (ui8*)malloc(Capacity * Vec->_ItemSize);
-	ASSERT(NewMem != NULL);
-
-	// Copy previously allocated & used memory into new memory and free it, if any.
-	if (Vec->_Mem != NULL && Vec->Size > 0)
-	{
-		memcpy(NewMem, Vec->_Mem, (Vec->Size > Capacity ? Capacity : Vec->Size) * Vec->_ItemSize);
-
-		free(Vec->_Mem);
 		Vec->_Mem = NULL;
-		Vec->_Capacity = 0;
+	}
+	else if (Vec->_Capacity > Capacity)
+	{
+		// Allocate more memory from provider.
+		MemArena_Alloc(&Vec->_MemoryProvider, (Vec->_Capacity - Capacity) * Vec->_ItemSize, Vec->_ItemAlign);
+	}
+	else
+	{
+		// If capacity lowers or remains the same, do nothing in particular.
+		// @TODO(Marc): It may be useful to explicitly decrease the size of the provider arena if ever we get
+		// too much wasted memory. But I don't anticipate this will happen because we tend to grow usage item-by-item
+		// and either get rid of everything in failure cases, or keep everything.
 	}
 
-	Vec->_Mem = NewMem;
 	Vec->_Capacity = Capacity;
-	Vec->Size = Vec->Size > Capacity ? Capacity : Vec->Size;
+	Vec->Size = Vec->Size > Vec->_Capacity ? Vec->_Capacity : Vec->Size;
 }
 
-// Creates a new vector with the provided start capacity and item size. Both parameters must be greater than 0 !
-struct Vector Vector_New(ui64 StartCapacity, ui16 ItemSize)
+// Creates a new vector with the provided start capacity and item size.
+// Must use a provider arena and give non-zero start capacity, item size and alignment !
+struct Vector Vector_New(struct MemArena* MemProvider, ui64 StartCapacity, ui16 ItemSize, ui16 ItemAlign)
 {
+	ASSERT(MemProvider != NULL);
 	ASSERT(ItemSize > 0);
+	ASSERT(ItemAlign > 0);
+	ASSERT(StartCapacity > 0);
 
 	struct Vector NewVec = { 0 };
 	NewVec._ItemSize = ItemSize;
+	NewVec._ItemAlign = ItemAlign;
+	NewVec._MemoryProvider = MemArena_CreateChild(MemProvider, StartCapacity);
 
-	Vector_SetCapacity(&NewVec, StartCapacity);
+	NewVec._Mem = MemArena_Alloc(&NewVec._MemoryProvider, StartCapacity * ItemSize, ItemAlign);
+	NewVec._Capacity = StartCapacity;
+	NewVec.Size = 0;
 
 	return NewVec;
 }
 
 // Clears passed vector completely, freeing its memory.
+// After calling this the Vector structure becomes invalid and must be discarded.
 void Vector_Destroy(struct Vector* Vec)
 {
 	ASSERT(Vec != NULL);
-
-	if (Vec->_Mem != NULL)
-	{
-		free(Vec->_Mem);
-		Vec->_Mem = NULL;
-	}
-
-	Vec->_Capacity = 0;
-	Vec->Size = 0;
+	Vector_SetCapacity(Vec, 0);
 }
 
 // Returns pointer to element at provided index in the vector.
@@ -171,7 +184,7 @@ struct Vector Vector_Copy(const struct Vector* Src)
 	return NewVec;
 }
 
-#define Vector_Create(Type, StartCapacity) (Vector_New((StartCapacity), sizeof(Type)))
+#define Vector_Create(Arena, Type, StartCapacity) (Vector_New((Arena), (StartCapacity), sizeof(Type), alignof(Type)))
 
 #define Vector_GetValueAt(Vec, Type, Index) (*(Type*)Vector_GetPtr(&(Vec), (Index)))
 #define Vector_GetPtrAt(Vec, Type, Index) ((Type*)Vector_GetPtr(&(Vec), (Index)))

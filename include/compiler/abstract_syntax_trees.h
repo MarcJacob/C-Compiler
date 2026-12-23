@@ -50,96 +50,108 @@ struct AST_Node
 		// Sometimes contained independently from an AST Node Tree, to express a specific type / symbol.
 		struct	
 		{	
-			struct TypeSignature* TypeSignature; // Contains the object's signature in terms of what base type it "produces", IE the stored type of variables and the return type of functions.
+			struct TypeBase TypeData;	// Contains the object's base type data in terms of what base type it "produces", 
+										// IE the stored base type of variables and the return base type of functions.
 			struct String_ANSI Name; // Symbol name for this object. During integration this is what is evaluated to determine if two objects refer to the same thing (on top of shadowing).
 			ui8 IsTypedef; // Indicates this object is a template for other objects to base themselves on at declaration.
 
-			struct
+			union
 			{
-				ui8 InitIsInitializerList; // If set, then must be initialized with Initializer List.
-				union
+				struct
 				{
-					struct Expression* Expression; // Initializer expression. Corresponds to bit count override if variable is a struct member.
-					struct Vector List; // List of expressions corresponding to array members if array, otherwise struct members.
-				} Initializer;
+					struct
+					{
+						ui8 InitIsInitializerList; // If set, then must be initialized with Initializer List.
+						struct Expression* InitExpression; // Initial value or initializer list expression.
 
-				struct Vector ArraySizes; // Vector type = Expression*. Contains expressions to be resolved to the sizes of the dimensions of the array, if any. If empty this variable isn't an array.
-			} Var;
+						struct Expression* ArraySizes; // Root expression to be resolved to the sizes of the dimensions of the array, if any. 
+						// If empty this variable isn't an array.
+					} Var; // Variable data
 
-			struct
-			{
-				struct AST_Node* StatementsBlock; // Root instruction block if this is a function definition.
+					struct
+					{
+						struct AST_Node* FirstParam; // First param declaration AST_Node.
+						struct AST_Node* StatementsBlock; // Root instruction block if this is a function definition.
 
-				// Vector of sub-objects, representing param variables.
-				struct Vector Params; // Vector type = AST_Node*.
-			} Func;
+						ui8 FuncPointerLevels; // Above 0 means this is a function pointer.
+					} Func; // Function / Function pointer data
+				};
 
-			// Struct declaration / definition.
-			struct
-			{
-				struct Vector Members;		// Vector type = AST_Node*. Sub-structures Variable Objects.
-				ui8 IsUnion : 1;			// Whether this structure acts as a union or collection of its members.
-			} Struct;
+				struct
+				{
+					// Struct declaration / definition.
+					struct
+					{
+						struct AST_Node* MembersBlock;	// Members declaration block statement node.
+						ui8 IsUnion : 1;				// Whether this structure acts as a union or collection of its members.
+					} Struct;
 
-			// Enum declaration / definition.
-			// Contains a set of expression nodes which declare symbols associated to a specific number automatically (vector index) or 
-			// to whatever they are assigned to.
-			struct
-			{
-				struct Vector Members; // Vector type = Expression*. Each expression must be a single VAR_ACCESS or an assignment with a VAR ACCESS as left operand.
-			} Enum;
-
+					// Enum declaration / definition.
+					// Contains a set of expression nodes which declare symbols associated to a specific number automatically (vector index) or 
+					// to whatever they are assigned to.
+					struct
+					{
+						struct Expression* Members; // Root Expression with member / value pairs separated by commas. 
+					} Enum;
+				};
+			};
 		} Obj;
 
 		// Root type for any statement found inside functions.
-		union
+		struct
 		{
-			struct
+			union
 			{
-				struct AST_Node* EntryCondition; // Expression node that should resolve to > 0 for initial entry into the block.
+				struct
+				{
+					struct AST_Node* EntryCondition; // Expression node that should resolve to > 0 for initial entry into the block.
 
-				struct AST_Node* ExecStatement; // Statement to be executed on successful entry.
-				struct AST_Node* ExecStatement_Else;	// Statement to be executed on entry failure.
-			} If;
+					struct AST_Node* ExecStatement; // Statement to be executed on successful entry.
+					struct AST_Node* ExecStatement_Else;	// Statement to be executed on entry failure.
+				} If;
 
-			struct
-			{
-				struct AST_Node* EntryCondition; // If non-NULL, expression node that should resolve to > 0 for initial entry into the block.
-				struct AST_Node* LoopCondition; // Expression node that should resolve to > 0 for re-entry.
+				struct
+				{
+					struct AST_Node* EntryCondition; // If non-NULL, expression node that should resolve to > 0 for initial entry into the block.
+					struct AST_Node* LoopCondition; // Expression node that should resolve to > 0 for re-entry.
 
-				struct AST_Node* ExecStatement; // Statement executed on each loop.
-			} While;
+					struct AST_Node* ExecStatement; // Statement executed on each loop.
+				} While;
 
-			struct
-			{
-				struct AST_Node* InitExpression; // Initial expression statement to be ran regardless before initial entry is attempted.
-				struct AST_Node* LoopCondition; // Expression statement that should resolve to > 0 for initial and repeated entry.
-				struct AST_Node* PostLoopExpression; // Expression statement to be executed after each loop before re-entry is attempted.
+				struct
+				{
+					struct AST_Node* InitExpression; // Initial expression statement to be ran regardless before initial entry is attempted.
+					struct AST_Node* LoopCondition; // Expression statement that should resolve to > 0 for initial and repeated entry.
+					struct AST_Node* PostLoopExpression; // Expression statement to be executed after each loop before re-entry is attempted.
 
-				struct AST_Node* ExecStatement; // Statement executed on each loop.
-			} For;
+					struct AST_Node* ExecStatement; // Statement executed on each loop.
+				} For;
 
-			// Container for an indefinite amount of sub-instructions.
-			struct
-			{
-				struct Vector Statements; // Sub-instructions contained in the block, in order of declaration.
-			} Block;
+				// Container for an indefinite amount of sub-instructions.
+				struct
+				{
+					struct AST_Node* FirstStatement; // Sub-instructions contained in the block, in order of declaration.
+				} Block;
 
-			// "Flow Control" statement affecting the program's execution flow (goto, return, break, continue...).
-			// Links a keyword to a sub-expression (if relevant).
-			struct
-			{
-				enum TOKEN_KEYWORD Keyword;
-				struct Expression* Expression; // Value expression to return if any.
-			} Control;
+				// "Flow Control" statement affecting the program's execution flow (goto, return, break, continue...).
+				// Links a keyword to a sub-expression (if relevant).
+				struct
+				{
+					enum TOKEN_KEYWORD Keyword;
+					struct Expression* Expression; // Value expression to return if any.
+				} Control;
 
-			// Container for a set of objects being declared in the context of a block.
-			struct
-			{
-				struct Vector Objects; // Vector type AST_Node*. Collection of Object nodes.
-			} ObjectDeclaration;
+				// Container for a set of objects being declared in the context of a block.
+				struct
+				{
+					struct AST_Node* Object; // Underlying declared Object node.
+				} ObjectDeclaration;
 
-			struct AST_Node* Expression; // Free-standing expression to be executed.
+				struct AST_Node* Expression; // Free-standing expression to be executed.
+			};
+
+			struct AST_Node* Next; // Next Statement in the sequence (next instruction in a block or a declaration).
+
 		} Statement;
 
 		struct Expression* Expression;

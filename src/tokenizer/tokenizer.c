@@ -16,10 +16,12 @@ void Tokenizer_Run(struct TokenizerProcess* Tokenizer)
 {
 	ASSERT(Tokenizer != NULL);
 	ASSERT(Tokenizer->SourceBuffer != NULL);
-	ASSERT(Tokenizer->Tokens != NULL);
+	ASSERT(Tokenizer->Memory != NULL);
+
+	// Create output vector and start filling it token by token.
+	Tokenizer->Tokens = Vector_Create(Tokenizer->Memory, struct Token, 256);
 
 	// Create root reader, then start the top-level iteration process.
-
 	struct CharBufferReader_ANSI SourceReader = CreateBufferReader_ANSI(Tokenizer->SourceBuffer);
 
 	char NextSourceChar = CharBufferReader_PeekNext(&SourceReader);
@@ -31,7 +33,7 @@ void Tokenizer_Run(struct TokenizerProcess* Tokenizer)
 			if (NextSourceChar == ' ')
 			{
 				// Flag the latest token if any that it precedes at least one whitespace.
-				struct Token* LatestToken = Vector_GetLastPtr(Tokenizer->Tokens);
+				struct Token* LatestToken = Vector_GetLastPtr(&Tokenizer->Tokens);
 				if (LatestToken != NULL) LatestToken->PrecedesWhitespace = 1;
 			}
 
@@ -75,7 +77,7 @@ void Tokenizer_Error(struct TokenizerProcess* Tokenizer, ui32 BufferLoc, const c
 	Tokenizer->Error.Location = BufferLoc;
 
 	va_list args;
-	va_start(args, &MsgFormat);
+	va_start(args, MsgFormat);
 	Tokenizer->Error.Message = String_CreateFormatV_ANSI(MsgFormat, args);
 	va_end(args);
 }
@@ -111,7 +113,7 @@ ui8 ParseKeyword(struct TokenizerProcess* Tokenizer, struct CharBufferReader_ANS
 			NewToken.BufferLocation = KeywordLoc;
 			NewToken.Keyword = Pair->Keyword;
 
-			Vector_PushPtr(Tokenizer->Tokens, &NewToken);
+			Vector_PushPtr(&Tokenizer->Tokens, &NewToken);
 
 			CloseNestedBufferReader_ANSI(&SourceReader, EntryReader, 1);
 			return 1;
@@ -149,7 +151,7 @@ PARSE_FAIL:
 		NewToken.BufferLocation = BufferLocation;
 		NewToken.Identifier = IdentifierStr;
 		
-		Vector_PushPtr(Tokenizer->Tokens, &NewToken);
+		Vector_PushPtr(&Tokenizer->Tokens, &NewToken);
 
 		CloseNestedBufferReader_ANSI(&SourceReader, EntryReader, 1);
 		return 1;
@@ -184,7 +186,7 @@ ui8 ParseSymbol(struct TokenizerProcess* Tokenizer, struct CharBufferReader_ANSI
 			NewToken.BufferLocation = SymbolLoc;
 			NewToken.Symbol = Pair->Symbol;
 
-			Vector_PushPtr(Tokenizer->Tokens, &NewToken);
+			Vector_PushPtr(&Tokenizer->Tokens, &NewToken);
 
 			CloseNestedBufferReader_ANSI(&SourceReader, EntryReader, 1);
 			return 1;
@@ -288,7 +290,7 @@ PARSE_FAIL:
 	NewToken.BufferLocation = TokenLoc;
 	NewToken.LiteralNumber.Integer = ParsedNumber;
 
-	Vector_PushPtr(Tokenizer->Tokens, &NewToken);
+	Vector_PushPtr(&Tokenizer->Tokens, &NewToken);
 
 	CloseNestedBufferReader_ANSI(&SourceReader, EntryReader, 1);
 	return 1;
@@ -389,7 +391,7 @@ PARSE_FAIL:
 	NewToken.BufferLocation = StringLoc;
 	NewToken.LiteralString = LiteralStr;
 
-	Vector_PushPtr(Tokenizer->Tokens, &NewToken);
+	Vector_PushPtr(&Tokenizer->Tokens, &NewToken);
 
 	CloseNestedBufferReader_ANSI(&SourceReader, EntryReader, 1);
 	return 1;
@@ -442,7 +444,7 @@ ui8 ParseLiteralChar(struct TokenizerProcess* Tokenizer, struct CharBufferReader
 	NewToken.Type = TOKEN_LITERAL_CHAR;
 	NewToken.LiteralCharacter = NextChar;
 
-	Vector_PushPtr(Tokenizer->Tokens, &NewToken);
+	Vector_PushPtr(&Tokenizer->Tokens, &NewToken);
 
 	CloseNestedBufferReader_ANSI(&SourceReader, EntryReader, 1);
 	return 1;
@@ -500,13 +502,12 @@ ui8 ParseComment(struct TokenizerProcess* Tokenizer, struct CharBufferReader_ANS
 void Tokenizer_PrintTokens(struct TokenizerProcess* Tokenizer)
 {
 	ASSERT(Tokenizer != NULL);
-	ASSERT(Tokenizer->Tokens != NULL);
 
 	printf("===== TOKENIZER OUTPUT =====\n\n");
 
-	for (int TokenIndex = 0; TokenIndex < Tokenizer->Tokens->Size; TokenIndex++)
+	for (int TokenIndex = 0; TokenIndex < Tokenizer->Tokens.Size; TokenIndex++)
 	{
-		struct Token* Tok = Vector_GetPtr(Tokenizer->Tokens, TokenIndex);
+		struct Token* Tok = Vector_GetPtr(&Tokenizer->Tokens, TokenIndex);
 
 		struct String_ANSI FormatString;
 

@@ -2,6 +2,7 @@
 
 #include "parser.h"
 
+struct AST_Node* ParseStatementNode(struct ParserProcess* Parser, struct MemArena* TargetMemory);
 
 void GetAllStatements_Block(struct AST_Node* BlockStatement, struct Vector* Out)
 {
@@ -11,9 +12,11 @@ void GetAllStatements_Block(struct AST_Node* BlockStatement, struct Vector* Out)
 
 	Vector_Push(*Out, struct AST_Node*, BlockStatement);
 
-	for (int i = 0; i < BlockStatement->Statement.Block.Statements.Size; i++)
+	struct AST_Node* Statement = BlockStatement->Statement.Block.FirstStatement;
+	while(Statement != NULL)
 	{
-		GetAllStatements(Vector_GetValueAt(BlockStatement->Statement.Block.Statements, struct AST_Node*, i), Out);
+		GetAllStatements(Statement, Out);
+		Statement = Statement->Statement.Next;
 	}
 }
 
@@ -77,11 +80,13 @@ void GetAllStatements(struct AST_Node* RootStatement, struct Vector* Out)
 }
 
 // Attempts to parse a Var Declaration statement node, up until reaching the provided end symbol.
-struct AST_Node* ParseObjectDeclarationStatementNode(struct ParserProcess* Parser, ui8 IsTypedef, struct TypeSignature* ObjectsType, enum TOKEN_SYMBOL EndSymbol)
+struct AST_Node* ParseObjectDeclarationStatementNode(struct ParserProcess* Parser, struct MemArena* TargetMemory, ui8 IsTypedef, struct TypeBase* ObjectsType, enum TOKEN_SYMBOL EndSymbol)
 {
 	int StartTokenIndex = Parser->TokenIndex;
 
 	struct AST_Node* ObjDecNode = NULL;
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
 
 	struct Token* NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL)
@@ -89,27 +94,30 @@ struct AST_Node* ParseObjectDeclarationStatementNode(struct ParserProcess* Parse
 	PARSE_FAIL_EOF:
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing variable.");
 	PARSE_FAIL:
-		if (ObjDecNode != NULL) FreeASTNode(ObjDecNode);
 		Parser->TokenIndex = StartTokenIndex;
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
 	// Construct Variable Declaration StatementNode node and return it.
-	ObjDecNode = AllocASTNode(AST_NODE_STATEMENT_OBJ_DEC);
+	ObjDecNode = AllocASTNode(&Memory, AST_NODE_STATEMENT_OBJ_DEC);
 	ObjDecNode->BufferLocation = NextToken->BufferLocation;
 
-	ObjDecNode->Statement.ObjectDeclaration.Objects = Vector_Create(struct AST_Node*, 1);
+	// TODO: Support multi-declaration by looping here and creating a chain of statements.
+	ObjDecNode->Statement.ObjectDeclaration.Object = ParseNextObject(Parser, &Memory, IsTypedef, ObjectsType);
 
-	if (!ParseNextObjects(Parser, IsTypedef, ObjectsType, &ObjDecNode->Statement.ObjectDeclaration.Objects))
+	if (ObjDecNode->Statement.ObjectDeclaration.Object == NULL)
 		goto PARSE_FAIL;
 
 	return ObjDecNode;
 }
 
-struct AST_Node* ParseBlockStatementNode(struct ParserProcess* Parser)
+struct AST_Node* ParseBlockStatementNode(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	int StartTokenIndex = Parser->TokenIndex;
 	struct AST_Node* BlockNode = NULL;
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
 
 	struct Token* NextToken = Parser_ConsumeToken(Parser);
 	if (NextToken == NULL)
@@ -118,7 +126,7 @@ struct AST_Node* ParseBlockStatementNode(struct ParserProcess* Parser)
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing block.");
 	PARSE_FAIL:
 		Parser->TokenIndex = StartTokenIndex;
-		if (BlockNode != NULL) FreeASTNode(BlockNode);
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
@@ -128,9 +136,8 @@ struct AST_Node* ParseBlockStatementNode(struct ParserProcess* Parser)
 		goto PARSE_FAIL;
 	}
 
-	BlockNode = AllocASTNode(AST_NODE_STATEMENT_BLOCK);
+	BlockNode = AllocASTNode(&Memory, AST_NODE_STATEMENT_BLOCK);
 	BlockNode->BufferLocation = NextToken->BufferLocation;
-	BlockNode->Statement.Block.Statements = Vector_Create(struct AST_Node*, 0);
 
 	NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL) goto PARSE_FAIL_EOF;
@@ -143,11 +150,12 @@ struct AST_Node* ParseBlockStatementNode(struct ParserProcess* Parser)
 	}
 
 	// Parse statements on loop. Any instruction other than sub-blocks should be separated by ';' tokens.
-	struct AST_Node* Statement = ParseStatementNode(Parser);
+	struct AST_Node* Statement = ParseStatementNode(Parser, &Memory);
+	BlockNode->Statement.Block.FirstStatement = Statement;
+
+	struct AST_Node* PreviousStatement = Statement;
 	while (!Parser->HasError && Statement != NULL)
 	{
-		Vector_Push(BlockNode->Statement.Block.Statements, struct AST_Node*, Statement);
-
 		NextToken = Parser_PeekToken(Parser);
 		if (NextToken == NULL) goto PARSE_FAIL_EOF;
 		if (Token_IsSymbol(NextToken, SYMBOL_BRACE_CLOSE))
@@ -156,7 +164,9 @@ struct AST_Node* ParseBlockStatementNode(struct ParserProcess* Parser)
 			break;
 		}
 
-		Statement = ParseStatementNode(Parser);
+		Statement = ParseStatementNode(Parser, &Memory);
+		PreviousStatement->Statement.Next = Statement;
+		PreviousStatement = Statement;
 	}
 
 	if (Parser->HasError)
@@ -170,26 +180,29 @@ struct AST_Node* ParseBlockStatementNode(struct ParserProcess* Parser)
 
 // Special wrapper for ParseStatementNode that disallows var declaration statements which wouldn't make sense
 // as single statements whose execution depends on a condition.
-struct AST_Node* ParseDependentStatementNode(struct ParserProcess* Parser)
+struct AST_Node* ParseDependentStatementNode(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
-	struct AST_Node* StatementNode = ParseStatementNode(Parser);
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
+	struct AST_Node* StatementNode = ParseStatementNode(Parser, &Memory);
 	if (StatementNode == NULL) return NULL;
 
 	// Do not allow a var declaration statement.
 	if (StatementNode->Type == AST_NODE_STATEMENT_OBJ_DEC)
 	{
 		Parser_Error(Parser, StatementNode->BufferLocation, "Dependent statement cannot be a declaration.");
-		FreeASTNode(StatementNode);
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
 	return StatementNode;
 }
 
-struct AST_Node* ParseConditionalStatementNode(struct ParserProcess* Parser)
+struct AST_Node* ParseConditionalStatementNode(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	int StartTokenIndex = Parser->TokenIndex;
 	struct AST_Node* StatementNode = NULL;
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
 
 	struct Token* NextToken = Parser_ConsumeToken(Parser);
 	if (NextToken == NULL)
@@ -198,7 +211,7 @@ struct AST_Node* ParseConditionalStatementNode(struct ParserProcess* Parser)
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing conditional instruction.");
 	PARSE_FAIL:
 		Parser->TokenIndex = StartTokenIndex;
-		if (StatementNode != NULL) FreeASTNode(StatementNode);
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
@@ -210,7 +223,7 @@ struct AST_Node* ParseConditionalStatementNode(struct ParserProcess* Parser)
 		goto PARSE_FAIL;
 	}
 
-	StatementNode = AllocASTNode(IsWhile ? AST_NODE_STATEMENT_WHILE : AST_NODE_STATEMENT_IF);
+	StatementNode = AllocASTNode(&Memory, IsWhile ? AST_NODE_STATEMENT_WHILE : AST_NODE_STATEMENT_IF);
 	StatementNode->BufferLocation = NextToken->BufferLocation;
 
 	// Parse the condition expression, specifically placing it in a parenthesis scope.
@@ -223,7 +236,7 @@ struct AST_Node* ParseConditionalStatementNode(struct ParserProcess* Parser)
 	}
 
 	// Parse condition expression until matching closing parenthesis.
-	struct AST_Node* ConditionNode = ParseExpressionASTNode(Parser, 0, 0);
+	struct AST_Node* ConditionNode = ParseExpressionASTNode(Parser, &Memory, 0);
 	if (ConditionNode == NULL)
 	{
 		Parser_Error(Parser, NextToken->BufferLocation, "Failed to parse conditional block expression.");
@@ -253,7 +266,7 @@ struct AST_Node* ParseConditionalStatementNode(struct ParserProcess* Parser)
 		StatementNode->Statement.If.EntryCondition = ConditionNode;
 	}
 
-	struct AST_Node* ExecNode = ParseDependentStatementNode(Parser);
+	struct AST_Node* ExecNode = ParseDependentStatementNode(Parser, &Memory);
 
 	if (ExecNode == NULL)
 	{
@@ -274,7 +287,7 @@ struct AST_Node* ParseConditionalStatementNode(struct ParserProcess* Parser)
 		if (Token_IsKeyword(NextToken, KEYWORD_ELSE))
 		{
 			Parser_ConsumeToken(Parser);
-			StatementNode->Statement.If.ExecStatement_Else = ParseDependentStatementNode(Parser);
+			StatementNode->Statement.If.ExecStatement_Else = ParseDependentStatementNode(Parser, &Memory);
 
 			if (StatementNode->Statement.If.ExecStatement_Else == NULL)
 			{
@@ -287,10 +300,12 @@ struct AST_Node* ParseConditionalStatementNode(struct ParserProcess* Parser)
 	return StatementNode;
 }
 
-struct AST_Node* ParseForStatementNode(struct ParserProcess* Parser)
+struct AST_Node* ParseForStatementNode(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	int StartTokenIndex = Parser->TokenIndex;
 	struct AST_Node* StatementNode = NULL;
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
 
 	struct Token* NextToken = Parser_ConsumeToken(Parser);
 	if (!Token_IsKeyword(NextToken, KEYWORD_FOR))
@@ -301,7 +316,7 @@ struct AST_Node* ParseForStatementNode(struct ParserProcess* Parser)
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing For instruction.");
 	PARSE_FAIL:
 		Parser->TokenIndex = StartTokenIndex;
-		if (StatementNode != NULL) FreeASTNode(StatementNode);
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
@@ -314,15 +329,15 @@ struct AST_Node* ParseForStatementNode(struct ParserProcess* Parser)
 		goto PARSE_FAIL;
 	}
 
-	StatementNode = AllocASTNode(AST_NODE_STATEMENT_FOR);
+	StatementNode = AllocASTNode(&Memory, AST_NODE_STATEMENT_FOR);
 	StatementNode->BufferLocation = NextToken->BufferLocation;
 
 	// Parse init, condition and post-loop expressions.
-	StatementNode->Statement.For.InitExpression = ParseExpressionASTNode(Parser, 0, 1);
+	StatementNode->Statement.For.InitExpression = ParseExpressionASTNode(Parser, &Memory, 1);
 	if (Parser->HasError) goto PARSE_FAIL;
-	StatementNode->Statement.For.LoopCondition = ParseExpressionASTNode(Parser, 0, 1);	
+	StatementNode->Statement.For.LoopCondition = ParseExpressionASTNode(Parser, &Memory, 1);	
 	if (Parser->HasError) goto PARSE_FAIL;
-	StatementNode->Statement.For.PostLoopExpression = ParseExpressionASTNode(Parser, 0, 0);
+	StatementNode->Statement.For.PostLoopExpression = ParseExpressionASTNode(Parser, &Memory, 0);
 	if (Parser->HasError) goto PARSE_FAIL;
 
 	// Check end character is correct and consume it.
@@ -339,7 +354,7 @@ struct AST_Node* ParseForStatementNode(struct ParserProcess* Parser)
 		goto PARSE_FAIL;
 	}
 
-	StatementNode->Statement.For.ExecStatement = ParseDependentStatementNode(Parser);
+	StatementNode->Statement.For.ExecStatement = ParseDependentStatementNode(Parser, &Memory);
 	if (StatementNode->Statement.For.ExecStatement == NULL)
 	{
 		Parser_Error(Parser, NextToken->BufferLocation, "Expected statement following for loop declaration.");
@@ -349,7 +364,7 @@ struct AST_Node* ParseForStatementNode(struct ParserProcess* Parser)
 	return StatementNode;
 }
 
-struct AST_Node* ParseSwitchStatementNode(struct ParserProcess* Parser)
+struct AST_Node* ParseSwitchStatementNode(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	// TODO: Parse switch statement.
 	// - Keyword check, expression.
@@ -361,12 +376,14 @@ struct AST_Node* ParseSwitchStatementNode(struct ParserProcess* Parser)
 	return NULL;
 }
 
-struct AST_Node* ParseControlStatementNode(struct ParserProcess* Parser)
+struct AST_Node* ParseControlStatementNode(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	// Parse a control keyword.
 	int StartTokenIndex = Parser->TokenIndex;
 
 	struct AST_Node* ControlStatementNode = NULL;
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
 
 	struct Token* NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL)
@@ -374,12 +391,12 @@ struct AST_Node* ParseControlStatementNode(struct ParserProcess* Parser)
 	PARSE_FAIL_EOF:
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing Control StatementNode.");
 	PARSE_FAIL:
-		if (ControlStatementNode != NULL) FreeASTNode(ControlStatementNode);
 		Parser->TokenIndex = StartTokenIndex;
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
-	ControlStatementNode = AllocASTNode(AST_NODE_STATEMENT_CONTROL);
+	ControlStatementNode = AllocASTNode(&Memory, AST_NODE_STATEMENT_CONTROL);
 	ControlStatementNode->BufferLocation = NextToken->BufferLocation;
 
 	switch (NextToken->Keyword)
@@ -402,7 +419,7 @@ struct AST_Node* ParseControlStatementNode(struct ParserProcess* Parser)
 	ControlStatementNode->Statement.Control.Keyword = NextToken->Keyword;
 
 	// Parse following expression. No expression is expected for BREAK and CONTINUE. For RETURN, whatever is parsed gets assigned and will be checked by Symbolizer.
-	struct Expression* ReturnExpression = ParseRootExpression(Parser, SYMBOL_SEMICOLON, 1);
+	struct Expression* ReturnExpression = ParseRootExpression(Parser, &Memory, 1);
 	if (Parser->HasError)
 	{
 		Parser_Error(Parser, NextToken->BufferLocation, "Error while parsing control keyword expression.");
@@ -416,7 +433,6 @@ struct AST_Node* ParseControlStatementNode(struct ParserProcess* Parser)
 	else if (ReturnExpression != NULL)
 	{
 		Parser_Error(Parser, ReturnExpression->BufferLocation, "Unexpected expression following keyword.");
-		FreeExpression(ReturnExpression);
 		goto PARSE_FAIL;
 	}
 
@@ -424,35 +440,38 @@ struct AST_Node* ParseControlStatementNode(struct ParserProcess* Parser)
 }
 
 // Parses a single statement of any type.
-struct AST_Node* ParseStatementNode(struct ParserProcess* Parser)
+struct AST_Node* ParseStatementNode(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	int StartTokenIndex = Parser->TokenIndex;
 	struct AST_Node* StatementNode = NULL;
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
 
 	struct Token* NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL)
 	{
 	PARSE_FAIL_EOF:
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing block.");
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
 	if (Token_IsSymbol(NextToken, SYMBOL_BRACE_OPEN))
 	{
-		StatementNode = ParseBlockStatementNode(Parser);
+		StatementNode = ParseBlockStatementNode(Parser, &Memory);
 	}
 	else if (Token_IsKeyword(NextToken, KEYWORD_IF)
 		|| Token_IsKeyword(NextToken, KEYWORD_WHILE))
 	{
-		StatementNode = ParseConditionalStatementNode(Parser);
+		StatementNode = ParseConditionalStatementNode(Parser, &Memory);
 	}
 	else if (Token_IsKeyword(NextToken, KEYWORD_FOR))
 	{
-		StatementNode = ParseForStatementNode(Parser);
+		StatementNode = ParseForStatementNode(Parser, &Memory);
 	}
 	else if (Token_IsKeyword(NextToken, KEYWORD_SWITCH))
 	{
-		StatementNode = ParseSwitchStatementNode(Parser);
+		StatementNode = ParseSwitchStatementNode(Parser, &Memory);
 	}
 	else if (
 		Token_IsKeyword(NextToken, KEYWORD_BREAK)
@@ -461,7 +480,7 @@ struct AST_Node* ParseStatementNode(struct ParserProcess* Parser)
 		|| Token_IsKeyword(NextToken, KEYWORD_CASE)
 		|| Token_IsKeyword(NextToken, KEYWORD_GOTO))
 	{
-		StatementNode = ParseControlStatementNode(Parser);
+		StatementNode = ParseControlStatementNode(Parser, &Memory);
 	}
 	else
 	{
@@ -474,12 +493,12 @@ struct AST_Node* ParseStatementNode(struct ParserProcess* Parser)
 			if (NextToken == NULL) goto PARSE_FAIL_EOF;
 		}
 
-		struct TypeSignature* ObjectsType = AllocTypeSignature();
+		struct TypeBase ObjectsType = { 0 };
 
 		int TypeTokenIndex = Parser->TokenIndex;
-		if (ParseBaseTypeSignature(Parser, ObjectsType))
+		if (ParseBaseTypeSignature(Parser, &ObjectsType))
 		{
-			StatementNode = ParseObjectDeclarationStatementNode(Parser, IsTypedef, ObjectsType, SYMBOL_SEMICOLON);
+			StatementNode = ParseObjectDeclarationStatementNode(Parser, &Memory, IsTypedef, &ObjectsType, SYMBOL_SEMICOLON);
 		}
 
 		if (StatementNode == NULL)
@@ -487,18 +506,14 @@ struct AST_Node* ParseStatementNode(struct ParserProcess* Parser)
 			if (IsTypedef)
 			{
 				Parser_Error(Parser, NextToken->BufferLocation, "Expected declaration.");
+				MemArena_Free(&Memory);
 				return NULL;
 			}
 
-			// Free previous allocated Objects type signature if parsing *that* was successful.
-			if (ObjectsType != NULL)
-			{
-				FreeTypeSignature(ObjectsType);
-				Parser->TokenIndex = TypeTokenIndex; // Restore correct token since we now don't want the type signature parsed.
-			}
+			Parser->TokenIndex = TypeTokenIndex; // Restore correct token since we now don't want the type signature parsed.
 
-			struct AST_Node* ExpressionNode = ParseExpressionASTNode(Parser, SYMBOL_SEMICOLON, 1);
-			StatementNode = AllocASTNode(AST_NODE_STATEMENT_EXP);
+			struct AST_Node* ExpressionNode = ParseExpressionASTNode(Parser, &Memory, 1);
+			StatementNode = AllocASTNode(&Memory, AST_NODE_STATEMENT_EXP);
 			StatementNode->BufferLocation = NextToken->BufferLocation;
 			StatementNode->Statement.Expression = ExpressionNode;
 		}
@@ -507,7 +522,7 @@ struct AST_Node* ParseStatementNode(struct ParserProcess* Parser)
 	if (Parser->HasError || StatementNode == NULL)
 	{
 		if (!Parser->HasError) Parser_Error(Parser, NextToken->BufferLocation, "Failed to parse statement.");
-		if (StatementNode != NULL) FreeASTNode(StatementNode);
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 	return StatementNode;

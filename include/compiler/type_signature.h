@@ -2,6 +2,8 @@
 #ifndef TYPE_SIGNATURE_INCLUDED
 #define TYPE_SIGNATURE_INCLUDED
 
+#include "vector.h"
+
 // Values for primitive types + an extra value indicating the type is user-defined. 
 enum DATATYPE
 {
@@ -29,16 +31,23 @@ enum TYPE_SIG_FLAGS
 	TYPE_IS_ENUM_OR_UNION = 1 << 6, // If set, this is an enum if STRUCTURED is 0, or a union if STRUCTURED is 1.
 };
 
-// Data Type information for a program Object.
-struct TypeSignature
+// Basic type information, collected at parse time.
+struct TypeBase
 {
 	enum DATATYPE Type;
 	enum TYPE_SIG_FLAGS Flags;
-
-	ui16 Size; // Total size in bytes. Resolved during integration except for primitive types. Does NOT account for array sizes !
-	struct String_ANSI TypeName; // String representation of the type / actual type name for USER_DEFINED types.
-
+	ui16 Size; // Total size in bytes. Resolved during integration for non-primitive types. Does NOT account for array sizes !
 	ui8 PointerLevel; // How many dereferences are required to reach the base data. If this is a function pointer, applies to the return value.
+
+	struct String_ANSI TypeName; // String representation of the type / actual type name for USER_DEFINED types.
+} Base;
+
+// Information for an integrated program type.
+// Used to reason about a broader definition of "type" that includes object-specific properties like array / pointer sizes,
+// function pointer param types...
+struct TypeSignature
+{
+	struct TypeBase Base;
 
 	ui8 IsFunctionPointer; // Is this a function pointer ?
 	struct
@@ -47,212 +56,156 @@ struct TypeSignature
 		struct Vector ParamTypes; // Vector type = TypeSignature*. Type signature of parameters.
 	} FuncPtr;
 
-	struct Vector ArraySizes; // Contains the sizes of the array dimensions carried by this type, if any. Vector type = i64. Determined on Integration.
+	struct Vector ArraySizes;	// Contains the sizes of the array dimensions carried by this type, if any. Vector type = i64.
 };
 
 #define POINTER_SIZE (_WIN64 ? 8 : 4)
 
-static inline struct TypeSignature GetPrimitiveTypeSignature_Void() 
+static inline struct TypeBase GetPrimitiveTypeBase_Void() 
 {
-	struct TypeSignature Def = { 0 };
+	struct TypeBase Def = { 0 };
 	Def.Size = 0;
 	Def.Type = DATATYPE_VOID;
 	return Def;
 }
 
-static inline struct TypeSignature GetPrimitiveTypeSignature_Char() 
+static inline struct TypeBase GetPrimitiveTypeBase_Char() 
 {
-	struct TypeSignature Def = { 0 };
+	struct TypeBase Def = { 0 };
 	Def.Size = 1;
 	Def.Type = DATATYPE_CHAR;
 	return Def;
 }
 
-static inline struct TypeSignature GetPrimitiveTypeSignature_Short()
+static inline struct TypeBase GetPrimitiveTypeBase_Short()
 {
-	struct TypeSignature Def = { 0 };
+	struct TypeBase Def = { 0 };
 	Def.Size = 2;
 	Def.Type = DATATYPE_SHORT;
 	return Def;
 }
 
-static inline struct TypeSignature GetPrimitiveTypeSignature_Int32() 
+static inline struct TypeBase GetPrimitiveTypeBase_Int32() 
 {
-	struct TypeSignature Def = { 0 };
+	struct TypeBase Def = { 0 };
 	Def.Size = 4;
 	Def.Type = DATATYPE_INT32;
 	return Def;
 }
 
-static inline struct TypeSignature GetPrimitiveTypeSignature_Int64() 
+static inline struct TypeBase GetPrimitiveTypeBase_Int64() 
 {
-	struct TypeSignature Def = { 0 };
+	struct TypeBase Def = { 0 };
 	Def.Size = 8;
 	Def.Type = DATATYPE_INT64;
 	return Def;
 }
 
-static inline struct TypeSignature GetPrimitiveTypeSignature_Float() 
+static inline struct TypeBase GetPrimitiveTypeBase_Float() 
 
 {
-	struct TypeSignature Def = { 0 };
+	struct TypeBase Def = { 0 };
 	Def.Size = 4;
 	Def.Type = DATATYPE_FLOAT;
 	return Def;
 }
 
-static inline struct TypeSignature GetPrimitiveTypeSignature_Double() 
+static inline struct TypeBase GetPrimitiveTypeBase_Double() 
 {
-	struct TypeSignature Def = { 0 };
+	struct TypeBase Def = { 0 };
 	Def.Size = 8;
 	Def.Type = DATATYPE_DOUBLE;
 	return Def;
 }
 
-static inline struct TypeSignature GetPrimitiveTypeSignature_String() 
+static inline struct TypeBase GetPrimitiveTypeBase_String() 
 {
-	struct TypeSignature Def = { 0 };
-	Def.PointerLevel = 1;
+	struct TypeBase Def = { 0 };
 	Def.Size = POINTER_SIZE;
 	Def.Type = DATATYPE_CHAR;
-	Def.Flags = TYPE_IS_CONST;
+	Def.PointerLevel = 1;
 	return Def;
 }
 
-static inline struct TypeSignature* AllocTypeSignature()
+// Returns a type signature from the specified primitive DATATYPE enum value.
+static inline struct TypeBase BuildPrimitiveTypeBase(enum DATATYPE PrimitiveType)
 {
-	struct TypeSignature* New = calloc(1, sizeof(struct TypeSignature));
-	ASSERT(New != NULL);
-	return New;
-}
-
-static inline struct TypeSignature* AllocTypeSignatureCopy(struct TypeSignature* SrcType)
-{
-	ASSERT(SrcType != NULL);
-
-	struct TypeSignature* New = AllocTypeSignature();
-	*New = *SrcType;
-
-	if (New->IsFunctionPointer)
-	{
-		New->FuncPtr.ParamTypes = Vector_Create(struct TypeSignature*, SrcType->FuncPtr.ParamTypes.Size);
-		// Perform recursive deep copy.
-		for (int ParamIndex = 0; ParamIndex < SrcType->FuncPtr.ParamTypes.Size; ParamIndex++)
-		{
-			Vector_Push(New->FuncPtr.ParamTypes, struct TypeSignature*,
-				AllocTypeSignatureCopy(Vector_GetValueAt(SrcType->FuncPtr.ParamTypes, struct TypeSignature*, ParamIndex)));
-		}
-	}
-
-	if (SrcType->ArraySizes.Size > 0)
-	{
-		New->ArraySizes = Vector_Copy(&SrcType->ArraySizes);
-	}
-
-	return New;
-}
-
-static inline void FreeTypeSignature(struct TypeSignature* TypeSig)
-{
-	if (TypeSig == NULL) return;
-
-	if (TypeSig->IsFunctionPointer)
-	{
-		for (int ParamIndex = 0; ParamIndex < TypeSig->FuncPtr.ParamTypes.Size; ParamIndex++)
-		{
-			FreeTypeSignature(Vector_GetValueAt(TypeSig->FuncPtr.ParamTypes, struct TypeSignature*, ParamIndex));
-		}
-		Vector_Destroy(&TypeSig->FuncPtr.ParamTypes);
-	}
-
-	Vector_Destroy(&TypeSig->ArraySizes);
-}
-
-// Returns a newly-allocated type signature from the specified primitive DATATYPE enum value.
-static inline struct TypeSignature* AllocPrimitiveTypeSignature(enum DATATYPE PrimitiveType)
-{
-	struct TypeSignature* Def = AllocTypeSignature();
-	ASSERT(Def != NULL);
-
 	switch (PrimitiveType)
 	{
 	case DATATYPE_VOID:
-		*Def = GetPrimitiveTypeSignature_Void();
+		return GetPrimitiveTypeBase_Void();
 		break;
 	case DATATYPE_CHAR:
-		*Def = GetPrimitiveTypeSignature_Char();
+		return GetPrimitiveTypeBase_Char();
 		break;
 	case DATATYPE_SHORT:
-		*Def = GetPrimitiveTypeSignature_Short();
+		return GetPrimitiveTypeBase_Short();
 		break;
 	case DATATYPE_INT32:
-		*Def = GetPrimitiveTypeSignature_Int32();
+		return GetPrimitiveTypeBase_Int32();
 		break;
 	case DATATYPE_INT64:
-		*Def = GetPrimitiveTypeSignature_Int64();
+		return GetPrimitiveTypeBase_Int64();
 		break;
 	case DATATYPE_FLOAT:
-		*Def = GetPrimitiveTypeSignature_Float();
+		return GetPrimitiveTypeBase_Float();
 		break;
 	case DATATYPE_DOUBLE:
-		*Def = GetPrimitiveTypeSignature_Double();
+		return GetPrimitiveTypeBase_Double();
 		break;
 	default:
 		ASSERT_MSG(0, "Attempted to get a primitive type signature for a non-primitive DATATYPE value.");
-		break;
+		return (const struct TypeBase){0};
 	}
-
-	return Def;
 }
 
 // Returns whether the passed type signature is a primitive value of the specified type.
-static inline ui8 TypeSignature_IsPrimitive(const struct TypeSignature* TypeSig, enum DATATYPE PrimitiveType)
+static inline ui8 TypeBase_IsPrimitive(const struct TypeBase* TypeSig, enum DATATYPE PrimitiveType)
 {
 	ASSERT(TypeSig != NULL);
 	ASSERT(PrimitiveType != DATATYPE_USER_DEFINED);
-	return TypeSig->Type == PrimitiveType && TypeSig->PointerLevel == 0 && !TypeSig->IsFunctionPointer;
+	return TypeSig->Type == PrimitiveType;
 }
 
-static inline ui8 TypeSignature_IsVoid(const struct TypeSignature* TypeSig)
+static inline ui8 TypeBase_IsVoid(const struct TypeBase* TypeSig)
 {
 	ASSERT(TypeSig != NULL);
-	return TypeSignature_IsPrimitive(TypeSig, DATATYPE_VOID);
+	return TypeBase_IsPrimitive(TypeSig, DATATYPE_VOID);
 }
 
-static inline ui8 TypeSignature_IsInteger(const struct TypeSignature* TypeSig)
+static inline ui8 TypeBase_IsInteger(const struct TypeBase* TypeSig)
 {
 	ASSERT(TypeSig != NULL);
 
-	return !TypeSig->IsFunctionPointer && TypeSig->PointerLevel == 0
-		&& (TypeSig->Type == DATATYPE_CHAR
+	return (TypeSig->Type == DATATYPE_CHAR
 			|| TypeSig->Type == DATATYPE_SHORT
 			|| TypeSig->Type == DATATYPE_INT32
 			|| TypeSig->Type == DATATYPE_INT64);
 }
 
-static inline ui8 TypeSignature_IsNumeric(const struct TypeSignature* TypeSig)
+static inline ui8 TypeBase_IsNumeric(const struct TypeBase* TypeSig)
 {
 	ASSERT(TypeSig != NULL);
-	return TypeSignature_IsInteger(TypeSig)
-		|| TypeSignature_IsPrimitive(TypeSig, DATATYPE_FLOAT)
-		|| TypeSignature_IsPrimitive(TypeSig, DATATYPE_DOUBLE);
+	return TypeBase_IsInteger(TypeSig)
+		|| TypeBase_IsPrimitive(TypeSig, DATATYPE_FLOAT)
+		|| TypeBase_IsPrimitive(TypeSig, DATATYPE_DOUBLE);
 }
 
-static inline ui8 TypeSignature_GetNumericRank(const struct TypeSignature* TypeSig)
+static inline ui8 TypeBase_GetNumericRank(const struct TypeBase* TypeSig)
 {
 	ASSERT(TypeSig != NULL);
 
-	if (TypeSignature_IsPrimitive(TypeSig, DATATYPE_CHAR)) return 1;
-	if (TypeSignature_IsPrimitive(TypeSig, DATATYPE_SHORT)) return 2;
-	if (TypeSignature_IsPrimitive(TypeSig, DATATYPE_INT32)) return 3;
-	if (TypeSignature_IsPrimitive(TypeSig, DATATYPE_INT64)) return 4;
-	if (TypeSignature_IsPrimitive(TypeSig, DATATYPE_FLOAT)) return 5;
-	if (TypeSignature_IsPrimitive(TypeSig, DATATYPE_DOUBLE)) return 6;
+	if (TypeBase_IsPrimitive(TypeSig, DATATYPE_CHAR)) return 1;
+	if (TypeBase_IsPrimitive(TypeSig, DATATYPE_SHORT)) return 2;
+	if (TypeBase_IsPrimitive(TypeSig, DATATYPE_INT32)) return 3;
+	if (TypeBase_IsPrimitive(TypeSig, DATATYPE_INT64)) return 4;
+	if (TypeBase_IsPrimitive(TypeSig, DATATYPE_FLOAT)) return 5;
+	if (TypeBase_IsPrimitive(TypeSig, DATATYPE_DOUBLE)) return 6;
 	return 0;
 }
 
 // Returns a human-readable name for a datatype: its specified type name for USER_DEFINED types (struct/union/enum/typedef), or a fixed string for primitive types.
-static inline const char* TypeSignature_GetName(const struct TypeSignature* TypeSig)
+static inline const char* TypeBase_GetName(const struct TypeBase* TypeSig)
 {
 	if (TypeSig == NULL)
 	{
@@ -288,20 +241,20 @@ static inline ui8 TypeSignaturesEquivalent(const struct TypeSignature* A, const 
 
 	if (A == B) return 1;
 
-	ui8 PointerLevelA = A->PointerLevel + (A->ArraySizes.Size > 0 && DecayArray);
-	ui8 PointerLevelB = B->PointerLevel + (B->ArraySizes.Size > 0 && DecayArray);
+	ui8 PointerLevelA = A->Base.PointerLevel + (A->ArraySizes.Size > 0 && DecayArray);
+	ui8 PointerLevelB = B->Base.PointerLevel + (B->ArraySizes.Size > 0 && DecayArray);
 
 	// Basic properties check
-	ui8 Equivalent = A->Type == B->Type
-		&& A->Flags == B->Flags
+	ui8 Equivalent = A->Base.Type == B->Base.Type
+		&& A->Base.Flags == B->Base.Flags
 		&& PointerLevelA == PointerLevelB 
-		&& A->Size == B->Size
+		&& A->Base.Size == B->Base.Size
 		&& A->IsFunctionPointer == B->IsFunctionPointer;
 
 	// Type name check, if relevant.
-	if (Equivalent && (A->TypeName.Length > 0 || B->TypeName.Length > 0))
+	if (Equivalent && (A->Base.TypeName.Length > 0 || B->Base.TypeName.Length > 0))
 	{
-		Equivalent = A->TypeName.Length == B->TypeName.Length && (strcmp(A->TypeName.Str, B->TypeName.Str) == 0);
+		Equivalent = A->Base.TypeName.Length == B->Base.TypeName.Length && (strcmp(A->Base.TypeName.Str, B->Base.TypeName.Str) == 0);
 	}
 
 	// Function pointer properties check, if relevant.
@@ -326,8 +279,11 @@ static inline ui8 TypeSignaturesEquivalent(const struct TypeSignature* A, const 
 	// Check array sizes if not decayed.
 	if (!DecayArray)
 		if (A->ArraySizes.Size != B->ArraySizes.Size)
+		{
 			return 0;
+		}
 		else
+		{
 			for (int i = 0; i < A->ArraySizes.Size; i++)
 			{
 				i64 ArraySizeA = Vector_GetValueAt(A->ArraySizes, i64, i);
@@ -335,6 +291,7 @@ static inline ui8 TypeSignaturesEquivalent(const struct TypeSignature* A, const 
 
 				if (ArraySizeA != ArraySizeB) return 0;
 			}
+		}
 
 	return Equivalent;
 }

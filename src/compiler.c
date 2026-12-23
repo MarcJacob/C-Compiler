@@ -5,7 +5,7 @@
 // Include stage implementations. This also of course includes the stages' specific symbols which is intended.
 #include "tokenizer/tokenizer.c"
 #include "parser/parser.c"
-#include "integrator/integrator.c"
+//#include "integrator/integrator.c"
 // ...
 
 void Compiler_Run(struct CompilerProcess* Compiler)
@@ -23,13 +23,15 @@ void Compiler_Run(struct CompilerProcess* Compiler)
 	// TODO: Support using more input files.
 
 	// Stage 1 - Tokenization.
-	struct Vector Tokens = Vector_Create(struct Token, 128);
+	struct Vector Tokens = {0};
 	{
 		struct CharBuffer_ANSI* SourceBuffer = Vector_GetValueAt(Compiler->InputFiles, struct CharBuffer_ANSI*, 0);
 
 		struct TokenizerProcess Tokenizer = { 0 };
+		struct MemArena TokenizerMemory = MemArena_CreateChild(Compiler->Memory, 1024);
 		Tokenizer.SourceBuffer = SourceBuffer;
-		Tokenizer.Tokens = &Tokens;
+		Tokenizer.Memory = &TokenizerMemory;
+
 		Tokenizer_Run(&Tokenizer);
 
 		// Handle Tokenizer Error if any.
@@ -41,18 +43,19 @@ void Compiler_Run(struct CompilerProcess* Compiler)
 			Compiler->ErrorMsg = String_CreateFormat_ANSI("TOKENIZER ERROR (%s, Loc = %d) > %s", "<SRC FILENAME>", Tokenizer.Error.Location, Tokenizer.Error.Message.Str);
 			return;
 		}
-		else
-		{
-			Tokenizer_PrintTokens(&Tokenizer);
-		}
+
+		Tokenizer_PrintTokens(&Tokenizer);
+		Tokens = Tokenizer.Tokens;
 	}
 
+#if 1 // PARSING ENABLED
+
 	// Stage 2 - Parsing.
-	struct Vector ParsedTreeRoots = Vector_Create(struct AST_Node*, 8);
 	{
 		struct ParserProcess Parser = { 0 };
+		struct MemArena ParserMemory = MemArena_CreateChild(Compiler->Memory, 1024);
 		Parser.SourceTokens = &Tokens;
-		Parser.RootNodes = &ParsedTreeRoots;
+		Parser.Memory = &ParserMemory;
 
 		Parser_Run(&Parser);
 
@@ -65,11 +68,11 @@ void Compiler_Run(struct CompilerProcess* Compiler)
 			Compiler->ErrorMsg = String_CreateFormat_ANSI("PARSER ERROR (%s, Loc = %d) > %s", "<SRC FILENAME>", Parser.Error.Location, Parser.Error.Message.Str);
 			return;
 		}
-		else
-		{
-			Parser_PrintTree(&Parser);
-		}
+		
+		Parser_PrintTree(&Parser);
 	}
+
+#if 0 // INTEGRATION ENABLED
 
 	// Stage 3 - Integration.
 	struct IntegratedProgramTree ProgramTree = { 0 };
@@ -96,4 +99,9 @@ void Compiler_Run(struct CompilerProcess* Compiler)
 		}
 
 	}
+
+#endif // INTEGRATION ENABLED
+
+#endif // PARSING ENABLED
+
 }

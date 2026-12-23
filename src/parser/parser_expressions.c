@@ -2,47 +2,49 @@
 
 #include "parser.h"
 
-static struct Expression* ParseExpressionableNode(struct ParserProcess* Parser, ui8* ParenthesisLevel);
+static struct Expression* ParseExpressionableNode(struct ParserProcess* Parser, struct MemArena* TargetMemory, ui8* ParenthesisLevel);
 
 // Attempts to parse the next available token as a literal expression.
-static struct Expression* ParseExpressionable_Literal(struct ParserProcess* Parser)
+static struct Expression* ParseExpressionable_Literal(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	struct Token* NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL) return NULL;
 
-	struct Expression* LiteralNode = AllocExpression();
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct Expression));
+
+	struct Expression* LiteralNode = AllocExpression(&Memory);
 	LiteralNode->BufferLocation = NextToken->BufferLocation;
-	LiteralNode->ResultType = AllocTypeSignature();
+	LiteralNode->ResultType = (const struct TypeSignature){ 0 };
 
 	switch (NextToken->Type)
 	{
 	case TOKEN_LITERAL_CHAR:
 		LiteralNode->Type = EXP_LITERAL_CHAR;
 		LiteralNode->Literal.Character = NextToken->LiteralCharacter;
-		*LiteralNode->ResultType = GetPrimitiveTypeSignature_Char();
+		LiteralNode->ResultType = (const struct TypeSignature){ .Base = GetPrimitiveTypeBase_Char() };
 		break;
 	case TOKEN_LITERAL_NUMBER_INT:
 		LiteralNode->Type = EXP_LITERAL_INT;
 		LiteralNode->Literal.Integer = NextToken->LiteralNumber.Integer;
-		*LiteralNode->ResultType = GetPrimitiveTypeSignature_Int64();
+		LiteralNode->ResultType = (const struct TypeSignature){ .Base = GetPrimitiveTypeBase_Int64() };
 		break;
 	case TOKEN_LITERAL_NUMBER_FLOAT:
 		LiteralNode->Type = EXP_LITERAL_FLOAT;
 		LiteralNode->Literal.Float = NextToken->LiteralNumber.Float;
-		*LiteralNode->ResultType = GetPrimitiveTypeSignature_Float();
+		LiteralNode->ResultType = (const struct TypeSignature){ .Base = GetPrimitiveTypeBase_Float() };
 		break;
 	case TOKEN_LITERAL_NUMBER_DOUBLE:
 		LiteralNode->Type = EXP_LITERAL_DOUBLE;
 		LiteralNode->Literal.Double = NextToken->LiteralNumber.Double;
-		*LiteralNode->ResultType = GetPrimitiveTypeSignature_Double();
+		LiteralNode->ResultType = (const struct TypeSignature){ .Base = GetPrimitiveTypeBase_Double() };
 		break;
 	case TOKEN_LITERAL_STRING:
 		LiteralNode->Type = EXP_LITERAL_STRING;
 		LiteralNode->Literal.String = String_Copy_ANSI(NextToken->LiteralString);
-		*LiteralNode->ResultType = GetPrimitiveTypeSignature_String();
+		LiteralNode->ResultType = (const struct TypeSignature){ .Base = GetPrimitiveTypeBase_String() };
 		break;
 	default:
-		FreeExpression(LiteralNode);
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
@@ -52,7 +54,7 @@ static struct Expression* ParseExpressionable_Literal(struct ParserProcess* Pars
 }
 
 // Attempts to parse the next available token as a variable read expression node.
-static struct Expression* ParseExpressionable_Variable(struct ParserProcess* Parser)
+static struct Expression* ParseExpressionable_Variable(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	struct Token* NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL) return NULL;
@@ -62,7 +64,7 @@ static struct Expression* ParseExpressionable_Variable(struct ParserProcess* Par
 		return NULL;
 	}
 
-	struct Expression* VarNode = AllocExpression();
+	struct Expression* VarNode = AllocExpression(TargetMemory);
 	VarNode->BufferLocation = NextToken->BufferLocation;
 
 	VarNode->Type = EXP_VAR_ACCESS;
@@ -75,7 +77,7 @@ static struct Expression* ParseExpressionable_Variable(struct ParserProcess* Par
 
 // Attempts to parse the next available token as an operator expression node, WITHOUT attempting to parse
 // the next tokens for an operand.
-static struct Expression* ParseExpressionable_Operator(struct ParserProcess* Parser)
+static struct Expression* ParseExpressionable_Operator(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	struct Token* NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL) return NULL;
@@ -88,7 +90,7 @@ static struct Expression* ParseExpressionable_Operator(struct ParserProcess* Par
 	}
 
 	// Parse next token as an operator node.
-	struct Expression* OpExpression = AllocExpression();
+	struct Expression* OpExpression = AllocExpression(TargetMemory);
 	OpExpression->BufferLocation = NextToken->BufferLocation;
 	OpExpression->Type = EXP_OP;
 	OpExpression->Op.OperatorSymbol = NextToken->Symbol;
@@ -100,11 +102,13 @@ static struct Expression* ParseExpressionable_Operator(struct ParserProcess* Par
 
 // Attempts to parse the next tokens as a function call, starting sub-expression parsing processes
 // for each parameter, delimited by commas (effectively overriding the standard nature of the comma operator).
-static struct Expression* ParseExpressionable_Function(struct ParserProcess* Parser)
+static struct Expression* ParseExpressionable_Function(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	int StartTokenIndex = Parser->TokenIndex;
 
 	struct Expression* FunctionExpressionableNode = NULL;
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct Expression));
 
 	struct Token* NextToken = Parser_ConsumeToken(Parser);
 	if (NextToken == NULL)
@@ -112,8 +116,8 @@ static struct Expression* ParseExpressionable_Function(struct ParserProcess* Par
 	PARSE_FAIL_EOF:
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing Function expressionable.");
 	PARSE_FAIL:
-		if (FunctionExpressionableNode != NULL) FreeExpression(FunctionExpressionableNode);
 		Parser->TokenIndex = StartTokenIndex;
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 	
@@ -132,20 +136,21 @@ static struct Expression* ParseExpressionable_Function(struct ParserProcess* Par
 		goto PARSE_FAIL;
 	}
 
-	FunctionExpressionableNode = AllocExpression();
+	FunctionExpressionableNode = AllocExpression(&Memory);
 	FunctionExpressionableNode->BufferLocation = IdentifierToken->BufferLocation;
 	FunctionExpressionableNode->Type = EXP_FUNC_CALL;
 	FunctionExpressionableNode->FunctionCall.FunctionName = IdentifierToken->Identifier;
 
 	// Start parsing param expressions until a closing parenthesis is reached.
-	FunctionExpressionableNode->FunctionCall.Params = Vector_Create(struct Expression*, 0);
+	memset(FunctionExpressionableNode->FunctionCall.Params, 0, sizeof(FunctionExpressionableNode->FunctionCall.Params));
 
+	ui8 ParamCount = 0;
 	for (NextToken = Parser_PeekToken(Parser);
 		!Token_IsSymbol(NextToken, SYMBOL_PARENTHESIS_CLOSE); NextToken = Parser_PeekToken(Parser))
 	{
 		if (NextToken == NULL) goto PARSE_FAIL_EOF;
 
-		struct Expression* NewExpr = ParseRootExpression(Parser, 1, 0);
+		struct Expression* NewExpr = ParseRootExpression(Parser, &Memory, 0);
 		if (NewExpr == NULL)
 		{
 			Parser_Error(Parser, NextToken->BufferLocation, "Failed to parse parameter expression.");
@@ -155,7 +160,7 @@ static struct Expression* ParseExpressionable_Function(struct ParserProcess* Par
 		NextToken = Parser_PeekToken(Parser);
 		if (NextToken == NULL) goto PARSE_FAIL_EOF;
 
-		Vector_Push(FunctionExpressionableNode->FunctionCall.Params, struct Expression*, NewExpr);
+		FunctionExpressionableNode->FunctionCall.Params[ParamCount++] = NewExpr;
 
 		Parser_ConsumeToken(Parser); // Consume whatever character caused the param expression to end.
 		if (Token_IsSymbol(NextToken, SYMBOL_OP_COMMA)) continue;
@@ -165,14 +170,18 @@ static struct Expression* ParseExpressionable_Function(struct ParserProcess* Par
 		goto PARSE_FAIL;
 	}
 
+	FunctionExpressionableNode->FunctionCall.ParamCount = ParamCount;
+
 	return FunctionExpressionableNode;
 }
 
 // Attempts to parse a Ternary operator node with a pre-built Ternary Delimitor operator and a parsed left operand for it.
 // The node must then be given its left operator (condition) and its right branch operand (if condition == 0).
-static struct Expression* ParseExpressionable_Ternary(struct ParserProcess* Parser)
+static struct Expression* ParseExpressionable_Ternary(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
-	int StartTokenIndex = Parser->TokenIndex;
+	ui32 StartTokenIndex = Parser->TokenIndex;
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct Expression));
 
 	struct Expression* TernaryNode = NULL;
 	struct Expression* DelimNode = NULL;
@@ -185,10 +194,8 @@ static struct Expression* ParseExpressionable_Ternary(struct ParserProcess* Pars
 	PARSE_FAIL_EOF:
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing Ternary expressionable.");
 	PARSE_FAIL:
-		FreeExpression(TernaryNode);
-		FreeExpression(DelimNode);
-		FreeExpression(TrueExpNode);
 		Parser->TokenIndex = StartTokenIndex;
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
@@ -198,7 +205,7 @@ static struct Expression* ParseExpressionable_Ternary(struct ParserProcess* Pars
 		goto PARSE_FAIL; // Not a ternary.
 	}
 
-	TernaryNode = AllocExpression();
+	TernaryNode = AllocExpression(&Memory);
 	TernaryNode->BufferLocation = NextToken->BufferLocation;
 	TernaryNode->Type = EXP_OP;
 	TernaryNode->Op.OperatorSymbol = SYMBOL_OP_TERNARY_BRANCH;
@@ -209,7 +216,7 @@ static struct Expression* ParseExpressionable_Ternary(struct ParserProcess* Pars
 
 	// Parse true expression, delimitor, then false expression.
 
-	TrueExpNode = ParseRootExpression(Parser, 0, 0);
+	TrueExpNode = ParseRootExpression(Parser, &Memory, 0);
 	if (TrueExpNode == NULL || TrueExpNode->Type == EXP_NOP)
 	{
 		Parser_Error(Parser, NextToken->BufferLocation, "Expected expression following ternary operator.");
@@ -229,14 +236,14 @@ static struct Expression* ParseExpressionable_Ternary(struct ParserProcess* Pars
 	NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL) goto PARSE_FAIL_EOF;
 
-	FalseExpNode = ParseRootExpression(Parser, 0, 0);
+	FalseExpNode = ParseRootExpression(Parser, &Memory, 0);
 	if (FalseExpNode == NULL)
 	{
 		Parser_Error(Parser, NextToken->BufferLocation, "Expected expression following ternary delimitor.");
 		goto PARSE_FAIL;
 	}
 
-	DelimNode = AllocExpression();
+	DelimNode = AllocExpression(&Memory);
 	DelimNode->Type = EXP_OP;
 	DelimNode->Op.OperatorSymbol = SYMBOL_OP_TERNARY_DELIM;
 	DelimNode->Op.LeftOperand = TrueExpNode;
@@ -247,9 +254,11 @@ static struct Expression* ParseExpressionable_Ternary(struct ParserProcess* Pars
 	return TernaryNode;
 }
 
-static struct Expression* ParseExpressionable_Sizeof(struct ParserProcess* Parser)
+static struct Expression* ParseExpressionable_Sizeof(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
-	int StartTokenIndex = Parser->TokenIndex;
+	ui32 StartTokenIndex = Parser->TokenIndex;
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct Expression));
 
 	struct Expression* SizeofNode = NULL;
 	struct Expression* OperandNode = NULL;
@@ -260,9 +269,8 @@ static struct Expression* ParseExpressionable_Sizeof(struct ParserProcess* Parse
 	PARSE_FAIL_EOF:
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing Sizeof expressionable.");
 	PARSE_FAIL:
-		FreeExpression(SizeofNode);
-		FreeExpression(OperandNode);
 		Parser->TokenIndex = StartTokenIndex;
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
@@ -275,10 +283,9 @@ static struct Expression* ParseExpressionable_Sizeof(struct ParserProcess* Parse
 	NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL) goto PARSE_FAIL_EOF;
 
-	SizeofNode = AllocExpression();
+	SizeofNode = AllocExpression(&Memory);
 	SizeofNode->Type = EXP_OP_SIZEOF;
-	SizeofNode->ResultType = AllocTypeSignature();
-	*SizeofNode->ResultType = GetPrimitiveTypeSignature_Int64();
+	SizeofNode->ResultType = (const struct TypeSignature){ .Base = GetPrimitiveTypeBase_Int64() };
 
 	// If an opening parenthesis is found, attempt to parse a datatype / declarator pair first.
 	// If that fails, or no parenthesis are found, parse an expression.
@@ -287,10 +294,10 @@ static struct Expression* ParseExpressionable_Sizeof(struct ParserProcess* Parse
 	{
 		Parser_ConsumeToken(Parser); // Consume '('.
 
-		struct TypeSignature* BaseType = AllocTypeSignature();
-		struct AST_Node* ObjNode = NULL; // "Host object node" to build the full signature with.
-		if (ParseBaseTypeSignature(Parser, BaseType)
-			&& (ObjNode = ParseObject_VarFunc(Parser, BaseType, 1, 0, 0)) != NULL)
+		struct TypeBase BaseType = {0};
+		struct AST_Node* ObjNode; // "Host object node" to build the full signature with.
+		if (ParseBaseTypeSignature(Parser, &BaseType)
+			&& (ObjNode = ParseObject_VarFunc(Parser, &Memory, &BaseType, 1, 0, 0)) != NULL)
 		{
 			if (ObjNode->Obj.Name.Length > 0)
 			{
@@ -306,17 +313,15 @@ static struct Expression* ParseExpressionable_Sizeof(struct ParserProcess* Parse
 			}
 
 			// Create "dummy expression" to hold the result type.
-			OperandNode = AllocExpression();
+			OperandNode = AllocExpression(&Memory);
 			OperandNode->Type = EXP_NOP;
 
 			// Extract the type signature from the constructed object and discard it.
-			OperandNode->ResultType = ObjNode->Obj.TypeSignature;
-			ObjNode->Obj.TypeSignature = NULL;
-			FreeASTNode(ObjNode);
+			OperandNode->ResultType = (const struct TypeSignature){ .Base = ObjNode->Obj.TypeData };
 		}
 		else
 		{
-			OperandNode = ParseRootExpression(Parser, 0, 0);
+			OperandNode = ParseRootExpression(Parser, &Memory, 0);
 			if (OperandNode == NULL || OperandNode->Type == EXP_NOP)
 			{
 				Parser_Error(Parser, NextToken->BufferLocation, "Expected expression or type declaration.");
@@ -338,7 +343,7 @@ static struct Expression* ParseExpressionable_Sizeof(struct ParserProcess* Parse
 	}
 	else
 	{
-		OperandNode = ParseRootExpression(Parser, 0, 1);
+		OperandNode = ParseRootExpression(Parser, &Memory, 1);
 		if (OperandNode == NULL)
 		{
 			Parser_Error(Parser, NextToken->BufferLocation, "Expected expression.");
@@ -350,9 +355,10 @@ static struct Expression* ParseExpressionable_Sizeof(struct ParserProcess* Parse
 	return SizeofNode;
 }
 
-static struct Expression* ParseExpressionable_Cast(struct ParserProcess* Parser)
+static struct Expression* ParseExpressionable_Cast(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	int StartTokenIndex = Parser->TokenIndex;
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct Expression));
 
 	struct Expression* CastNode = NULL;
 	struct Expression* OperandNode = NULL;
@@ -365,10 +371,8 @@ static struct Expression* ParseExpressionable_Cast(struct ParserProcess* Parser)
 	PARSE_FAIL_EOF:
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing Cast expressionable.");
 	PARSE_FAIL:
-		FreeExpression(CastNode);
-		FreeASTNode(ObjNode);
-		FreeExpression(OperandNode);
 		Parser->TokenIndex = StartTokenIndex;
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
@@ -380,14 +384,13 @@ static struct Expression* ParseExpressionable_Cast(struct ParserProcess* Parser)
 
 	Parser_ConsumeToken(Parser); // Consume '('.
 
-	struct TypeSignature* TargetTypeSig = AllocTypeSignature();
-	if (!ParseBaseTypeSignature(Parser, TargetTypeSig))
+	struct TypeBase TargetTypeSig = {0};
+	if (!ParseBaseTypeSignature(Parser, &TargetTypeSig))
 	{
-		FreeTypeSignature(TargetTypeSig);
 		goto PARSE_FAIL; // Don't error out as this could still be a valid expression.
 	}
 
-	ObjNode = ParseObject_VarFunc(Parser, TargetTypeSig, 1, 0, 0);
+	ObjNode = ParseObject_VarFunc(Parser, &Memory, &TargetTypeSig, 1, 0, 0);
 	if (ObjNode == NULL)
 	{
 		Parser_Error(Parser, NextToken->BufferLocation, "Expected type declaration.");
@@ -403,12 +406,6 @@ static struct Expression* ParseExpressionable_Cast(struct ParserProcess* Parser)
 	if (ObjNode->Type == AST_NODE_OBJ_FUNC)
 	{
 		Parser_Error(Parser, NextToken->BufferLocation, "Target type of a cast cannot be a function.");
-		goto PARSE_FAIL;
-	}
-
-	if (ObjNode->Obj.TypeSignature->ArraySizes.Size > 0)
-	{
-		Parser_Error(Parser, NextToken->BufferLocation, "Target type of a cast cannot be an array.");
 		goto PARSE_FAIL;
 	}
 
@@ -430,12 +427,12 @@ static struct Expression* ParseExpressionable_Cast(struct ParserProcess* Parser)
 	if (!Token_IsSymbol(NextToken, SYMBOL_PARENTHESIS_OPEN))
 	{
 		ui8 ParenthesisLevel = 0;
-		OperandNode = ParseExpressionableNode(Parser, &ParenthesisLevel); // Parse only the next expressionable as operand. It will effectively be "shielded" from precedence concerns.
+		OperandNode = ParseExpressionableNode(Parser, &Memory, &ParenthesisLevel); // Parse only the next expressionable as operand. It will effectively be "shielded" from precedence concerns.
 	}
 	else
 	{
 		Parser_ConsumeToken(Parser); // Consume '(' so the parsed expression below will stop at the corresponding closing parenthesis.
-		OperandNode = ParseRootExpression(Parser, 0, 0);
+		OperandNode = ParseRootExpression(Parser, &Memory, 0);
 
 		NextToken = Parser_PeekToken(Parser);
 		if (NextToken == NULL) goto PARSE_FAIL_EOF;
@@ -447,10 +444,10 @@ static struct Expression* ParseExpressionable_Cast(struct ParserProcess* Parser)
 		}
 	}
 
-	CastNode = AllocExpression();
+	CastNode = AllocExpression(&Memory);
 	CastNode->BufferLocation = ObjNode->BufferLocation;
 	CastNode->Type = EXP_OP_CAST;
-	CastNode->ResultType = ObjNode->Obj.TypeSignature;
+	CastNode->ResultType = (const struct TypeSignature){ .Base = ObjNode->Obj.TypeData };
 	CastNode->Cast.Operand = OperandNode;
 
 	return CastNode;
@@ -460,29 +457,31 @@ static struct Expression* ParseExpressionable_Cast(struct ParserProcess* Parser)
 // An expressionable is an expression node that is either a leaf node, or incomplete in the case of operators.
 // They can either be built from a single token or trigger a more complex parsing system that ends up forming
 // its own expression tree. The only commonality between expressionables is that they are "atomic" in the way they're parsed.
-static struct Expression* ParseExpressionableNode(struct ParserProcess* Parser, ui8* ParenthesisLevel)
+static struct Expression* ParseExpressionableNode(struct ParserProcess* Parser, struct MemArena* TargetMemory, ui8* ParenthesisLevel)
 {
 	struct Expression* Expressionable = NULL;
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct Expression));
 
 PARSE_EXPRESSIONABLE:
 	// Handle all valid Expressionable types.
 	// For this determination to go a little faster, put the simplest or most specific types at the top
 	// since they are faster to discard as a possibility.
-	Expressionable = ParseExpressionable_Literal(Parser);
+	Expressionable = ParseExpressionable_Literal(Parser, &Memory);
 	if (Expressionable == NULL)
-		Expressionable = ParseExpressionable_Ternary(Parser);
+		Expressionable = ParseExpressionable_Ternary(Parser, &Memory);
 	if (Expressionable == NULL)
-		Expressionable = ParseExpressionable_Sizeof(Parser);
+		Expressionable = ParseExpressionable_Sizeof(Parser, &Memory);
 	if (Expressionable == NULL)
-		Expressionable = ParseExpressionable_ArrayAccess(Parser);
+		Expressionable = ParseExpressionable_ArrayAccess(Parser, &Memory);
 	if (Expressionable == NULL)
-		Expressionable = ParseExpressionable_Cast(Parser);
+		Expressionable = ParseExpressionable_Cast(Parser, &Memory);
 	if (Expressionable == NULL)
-		Expressionable = ParseExpressionable_Function(Parser);
+		Expressionable = ParseExpressionable_Function(Parser, &Memory);
 	if (Expressionable == NULL)
-		Expressionable = ParseExpressionable_Operator(Parser);
+		Expressionable = ParseExpressionable_Operator(Parser, &Memory);
 	if (Expressionable == NULL)
-		Expressionable = ParseExpressionable_Variable(Parser);
+		Expressionable = ParseExpressionable_Variable(Parser, &Memory);
 
 	struct Token* NextToken = Parser_PeekToken(Parser);
 	if (Expressionable == NULL && Token_IsSymbol(NextToken, SYMBOL_PARENTHESIS_OPEN))
@@ -587,7 +586,7 @@ static struct Expression* HandleOperatorPrecedence(struct Expression* RootExpres
 // Returns the root of the resulting expression tree.
 // End Symbol is used so in the case of parsing the next expressionable as a right operator, we can determine when
 // to use an empty NOP node instead.
-static struct Expression* ParseOperatorExpression(struct ParserProcess* Parser, struct Expression* Op, ui8* OutParenthesisLevel)
+static struct Expression* ParseOperatorExpression(struct ParserProcess* Parser, struct MemArena* TargetMemory, struct Expression* Op, ui8* OutParenthesisLevel)
 {
 	ASSERT(Op != NULL);
 	ASSERT(Op->Type == EXP_OP);
@@ -606,7 +605,10 @@ static struct Expression* ParseOperatorExpression(struct ParserProcess* Parser, 
 	if (NeedsLeftOperand && Op->Op.LeftOperand == NULL)
 	{
 		Parser_Error(Parser, Op->BufferLocation, "Left operand required for operator.");
-		return NULL;	}
+		return NULL;
+	}
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct Expression));
 
 	ui8 NeedsRightOperand = !Symbol_IsRightUnaryOp(OpSymbol);
 
@@ -639,12 +641,12 @@ static struct Expression* ParseOperatorExpression(struct ParserProcess* Parser, 
 		PARSE_FAIL_EOF:
 			Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing expression.");
 		PARSE_FAIL:
-			if (RightOperand != NULL) FreeExpression(RightOperand);
+			MemArena_Free(&Memory);
 			return NULL;
 		}
 
 		// Parse next available expressionable.
-		RightOperand = ParseExpressionableNode(Parser, &ParenthesisLevel);
+		RightOperand = ParseExpressionableNode(Parser, &Memory, &ParenthesisLevel);
 		if (RightOperand == NULL)
 		{
 			Parser_Error(Parser, NextToken->BufferLocation, "Unexpected token while parsing right operand for operator.");
@@ -660,7 +662,7 @@ static struct Expression* ParseOperatorExpression(struct ParserProcess* Parser, 
 		if (RightOperand->Type == EXP_OP)
 		{
 			// The right operand is parsed without a left operand for itself meaning it will only work with left unary operators.
-			Op->Op.RightOperand = ParseOperatorExpression(Parser, RightOperand, &ParenthesisLevel);
+			Op->Op.RightOperand = ParseOperatorExpression(Parser, &Memory, RightOperand, &ParenthesisLevel);
 			if (Op->Op.RightOperand == NULL)
 			{
 				Parser_Error(Parser, NextToken->BufferLocation, "Failed to parse right operand operator expression.");
@@ -700,11 +702,14 @@ static struct Expression* ParseOperatorExpression(struct ParserProcess* Parser, 
 	return Op;
 }
 
-// Parses a new Expression Tree using the next tokens. Returns the root node if successful, NULL if no expression
+// Parses a new Expression Tree using the next tokens into the provided memory.
+// Returns the root node if successful, NULL if no expression
 // could be parsed or if there was an error.
-struct Expression* ParseRootExpression(struct ParserProcess* Parser, ui8 StopAtComma, ui8 ConsumeStopChar)
+struct Expression* ParseRootExpression(struct ParserProcess* Parser, struct MemArena* TargetMemory, ui8 ConsumeStopChar)
 {
 	int TokenStartIndex = Parser->TokenIndex;
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct Expression));
 
 	struct Expression* ExpressionRootNode = NULL;
 	struct Token* NextToken = Parser_PeekToken(Parser);
@@ -713,7 +718,7 @@ struct Expression* ParseRootExpression(struct ParserProcess* Parser, ui8 StopAtC
 	PARSE_FAIL_EOF:
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing expression.");
 	PARSE_FAIL:
-		if (ExpressionRootNode != NULL) FreeExpression(ExpressionRootNode);
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
@@ -727,7 +732,6 @@ struct Expression* ParseRootExpression(struct ParserProcess* Parser, ui8 StopAtC
 		// Check for End Symbol if outside a parenthesis scope.
 		if (ParenthesisLevel == 0 && 
 			(Token_IsSymbol(NextToken, SYMBOL_SEMICOLON) 
-				|| (StopAtComma && Token_IsSymbol(NextToken, SYMBOL_OP_COMMA))
 				|| Token_IsSymbol(NextToken, SYMBOL_PARENTHESIS_CLOSE)
 				|| Token_IsSymbol(NextToken, SYMBOL_BRACE_CLOSE)
 				|| Token_IsSymbol(NextToken, SYMBOL_BRACKET_CLOSE)
@@ -745,7 +749,7 @@ struct Expression* ParseRootExpression(struct ParserProcess* Parser, ui8 StopAtC
 		}
 
 		// Get the next node composing the expression.
-		struct Expression* NextNode = ParseExpressionableNode(Parser, &ParenthesisLevel);
+		struct Expression* NextNode = ParseExpressionableNode(Parser, &Memory, &ParenthesisLevel);
 		if (NextNode == NULL)
 		{
 			Parser_Error(Parser, NextToken->BufferLocation, "Unexpected token in expression.");
@@ -761,7 +765,7 @@ struct Expression* ParseRootExpression(struct ParserProcess* Parser, ui8 StopAtC
 			NextNode->Op.LeftOperand = ExpressionRootNode;
 
 			// Continue parsing to obtain the right operand of this operator.
-			ExpressionRootNode = ParseOperatorExpression(Parser, NextNode, &ParenthesisLevel);
+			ExpressionRootNode = ParseOperatorExpression(Parser, &Memory, NextNode, &ParenthesisLevel);
 			if (ExpressionRootNode == NULL)
 			{
 				if (Parser->HasError) goto PARSE_FAIL;
@@ -797,7 +801,7 @@ struct Expression* ParseRootExpression(struct ParserProcess* Parser, ui8 StopAtC
 	// If parsing didn't encounter an error but failed to find anything, just return a NOP expression node.
 	if (ExpressionRootNode == NULL)
 	{
-		ExpressionRootNode = AllocExpression();
+		ExpressionRootNode = AllocExpression(&Memory);
 		ExpressionRootNode->BufferLocation = Parser_PeekToken(Parser)->BufferLocation;
 		ExpressionRootNode->Type = EXP_NOP;
 	}
@@ -808,16 +812,19 @@ struct Expression* ParseRootExpression(struct ParserProcess* Parser, ui8 StopAtC
 // Entry point of expression parsing for AST Parsing. Parses a node wrapping a root expression until reaching an end symbol (';' or ',' if specified) or a closing parenthesis
 // that does not match an opening parenthesis inside the expression itself.
 // Creates and wraps a NOP expression if no expression could be parsed at all, or NULL if there was a parser error.
-struct AST_Node* ParseExpressionASTNode(struct ParserProcess* Parser, ui8 StopAtComma, ui8 ConsumeStopChar)
+struct AST_Node* ParseExpressionASTNode(struct ParserProcess* Parser, struct MemArena* TargetMemory, ui8 ConsumeStopChar)
 {
-	struct AST_Node* ExpressionRootASTNode = AllocASTNode(AST_NODE_EXPRESSION);
-	ExpressionRootASTNode->Expression = ParseRootExpression(Parser, StopAtComma, ConsumeStopChar);
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
+
+	struct AST_Node* ExpressionRootASTNode = AllocASTNode(&Memory, AST_NODE_EXPRESSION);
+	ExpressionRootASTNode->Expression = ParseRootExpression(Parser, &Memory, ConsumeStopChar);
 	if (ExpressionRootASTNode->Expression == NULL)
 	{
 		if (Parser->HasError)
 		{
 			Parser_Error(Parser, Parser_PeekToken(Parser)->BufferLocation, "Error parsing expression.");
 		}
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
@@ -825,9 +832,11 @@ struct AST_Node* ParseExpressionASTNode(struct ParserProcess* Parser, ui8 StopAt
 	return ExpressionRootASTNode;
 }
 
-struct Expression* ParseExpressionable_ArrayAccess(struct ParserProcess* Parser)
+struct Expression* ParseExpressionable_ArrayAccess(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
 	int StartTokenIndex = Parser->TokenIndex;
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct Expression));
+
 	struct Expression* ArrayAccessNode = NULL;
 
 	struct Token* NextToken = Parser_PeekToken(Parser);
@@ -836,8 +845,8 @@ struct Expression* ParseExpressionable_ArrayAccess(struct ParserProcess* Parser)
 	PARSE_FAIL_EOF:
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing array access expression.");
 	PARSE_FAIL:
-		if (ArrayAccessNode != NULL) FreeExpression(ArrayAccessNode);
 		Parser->TokenIndex = StartTokenIndex;
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
@@ -849,7 +858,7 @@ struct Expression* ParseExpressionable_ArrayAccess(struct ParserProcess* Parser)
 	}
 
 	// Parse whatever expression follows and expect it to end with a closing bracket.
-	struct Expression* IndexExpressionNode = ParseRootExpression(Parser, 0, 0);
+	struct Expression* IndexExpressionNode = ParseRootExpression(Parser, &Memory, 0);
 	if (IndexExpressionNode == NULL)
 	{
 		Parser_Error(Parser, NextToken->BufferLocation, "Expected expression.");
@@ -867,7 +876,7 @@ struct Expression* ParseExpressionable_ArrayAccess(struct ParserProcess* Parser)
 	// Create a new Array Access operator node and assign the index expression as its right operand, and leave
 	// the left operand empty.
 
-	ArrayAccessNode = AllocExpression();
+	ArrayAccessNode = AllocExpression(&Memory);
 	ArrayAccessNode->BufferLocation = NextToken->BufferLocation;
 	ArrayAccessNode->Type = EXP_OP;
 	ArrayAccessNode->Op.OperatorSymbol = SYMBOL_OP_ARRAY_ACCESS;

@@ -26,6 +26,8 @@ struct CompilerProcess
 	struct Vector InputFiles; // Vector type CharBuffer_ANSI* 
 	struct Vector OutputFiles; // Vector type CharBuffer_ANSI* 
 
+	struct MemArena* Memory; // Memory available for use by the entire compilation process.
+
 	enum COMPILER_ERROR_CODE ErrorCode_Global; // Main error code of compiler has a whole.
 	ui8 ErrorCode_Stage; // Optional extra error code filled in by the specific stage where the error happened.
 	

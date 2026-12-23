@@ -6,15 +6,13 @@
 
 #include "parser.h"
 
-struct AST_Node* ParseObject_Enum_Def(struct ParserProcess* Parser);
-struct AST_Node* ParseObject_Struct_Def(struct ParserProcess* Parser);
-
-struct AST_Node* ParseObject_Enum_Def(struct ParserProcess* Parser)
+struct AST_Node* ParseObject_Enum_Def(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
+
 	// Expect an opening brace, then start parsing expressions.
 
-	struct AST_Node* EnumNode = AllocASTNode(AST_NODE_OBJ_ENUM);
-	EnumNode->Obj.Enum.Members = Vector_Create(struct AST_Node*, 0);
+	struct AST_Node* EnumNode = AllocASTNode(&Memory, AST_NODE_OBJ_ENUM);
 
 	struct Token* NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL)
@@ -22,7 +20,7 @@ struct AST_Node* ParseObject_Enum_Def(struct ParserProcess* Parser)
 	PARSE_FAIL_EOF:
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing struct.");
 	PARSE_FAIL:
-		FreeASTNode(EnumNode);
+		MemArena_Free(&Memory);
 		return 0;
 	}
 
@@ -32,41 +30,17 @@ struct AST_Node* ParseObject_Enum_Def(struct ParserProcess* Parser)
 	}
 	Parser_ConsumeToken(Parser); // Consume '{'.
 
-	// Parse comma-separated expressions until closing brace is reached.
-	// Expect each expression to be of two possible formats:
-	// - VAR_ACCESS (Enum member with auto assignment)
-	// - OP ASSIGN (LEFT: VAR_ACCESS, RIGHT: EXPR) (Enum member with explicit assignment).
-
 	NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL) goto PARSE_FAIL_EOF;
 
-	for(;;)
+	// Parse members expression. It must end with a closing brace.
+	EnumNode->Obj.Enum.Members = ParseRootExpression(Parser, &Memory, 0);
+
+	NextToken = Parser_ConsumeToken(Parser);
+	if (NextToken == NULL) goto PARSE_FAIL_EOF;
+
+	if (!Token_IsSymbol(NextToken, SYMBOL_BRACE_CLOSE))
 	{
-		struct Expression* MemberExpNode = ParseRootExpression(Parser, 1, 0);
-
-		// If expression is NOP (typically happens between the last member's comma and closing bracket), don't do anything.
-		if (MemberExpNode->Type != EXP_NOP)
-		{
-			// Check expression format and add to members vector.
-			ui8 ExpressionIsValid = MemberExpNode->Type == EXP_VAR_ACCESS
-				|| (MemberExpNode->Type == EXP_OP && MemberExpNode->Op.LeftOperand != NULL
-					&& MemberExpNode->Op.LeftOperand->Type == EXP_VAR_ACCESS);
-
-			if (!ExpressionIsValid)
-			{
-				Parser_Error(Parser, MemberExpNode->BufferLocation, "Invalid enum member declaration.");
-				goto PARSE_FAIL;
-			}
-
-			Vector_Push(EnumNode->Obj.Enum.Members, struct Expression*, MemberExpNode);
-		}
-
-		NextToken = Parser_ConsumeToken(Parser); // Consume whatever ended the expression.
-		if (NextToken == NULL) goto PARSE_FAIL_EOF;
-
-		if (Token_IsSymbol(NextToken, SYMBOL_OP_COMMA)) continue;
-		if (Token_IsSymbol(NextToken, SYMBOL_BRACE_CLOSE)) break;
-		
 		// Else...
 		Parser_Error(Parser, NextToken->BufferLocation, "Expected '}' token.");
 		goto PARSE_FAIL;
@@ -76,12 +50,13 @@ struct AST_Node* ParseObject_Enum_Def(struct ParserProcess* Parser)
 }
 
 // Attempts the parsing process for a single structure object.
-struct AST_Node* ParseObject_Struct_Def(struct ParserProcess* Parser)
+struct AST_Node* ParseObject_Struct_Def(struct ParserProcess* Parser, struct MemArena* TargetMemory)
 {
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
+
 	// Expect an opening brace, then start parsing variable, struct / union and enum objects.
 
-	struct AST_Node* StructNode = AllocASTNode(AST_NODE_OBJ_STRUCT);
-	StructNode->Obj.Struct.Members = Vector_Create(struct AST_Node*, 2);
+	struct AST_Node* StructNode = AllocASTNode(&Memory, AST_NODE_OBJ_STRUCT);
 
 	struct Token* NextToken = Parser_PeekToken(Parser);
 	if (NextToken == NULL)
@@ -89,7 +64,7 @@ struct AST_Node* ParseObject_Struct_Def(struct ParserProcess* Parser)
 	PARSE_FAIL_EOF:
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF while parsing struct.");
 	PARSE_FAIL:
-		FreeASTNode(StructNode);
+		MemArena_Free(&Memory);
 		return NULL;
 	}
 
@@ -97,111 +72,30 @@ struct AST_Node* ParseObject_Struct_Def(struct ParserProcess* Parser)
 	{
 		goto PARSE_FAIL;
 	}
-	Parser_ConsumeToken(Parser); // Consume '{'.
 
-	// Parse members until the closing brace is reached. Each member slot may itself be a nested sub-structure.
-	NextToken = Parser_PeekToken(Parser);
-	if (NextToken == NULL) goto PARSE_FAIL_EOF;
-
-	while (!Token_IsSymbol(NextToken, SYMBOL_BRACE_CLOSE))
+	// Parse statement block. At integration time, it will be processed to ensure it only contains valid declarations.
+	StructNode->Obj.Struct.MembersBlock = ParseBlockStatementNode(Parser, &Memory);
+	if (StructNode->Obj.Struct.MembersBlock == NULL)
 	{
-		struct TypeSignature* MemberType = AllocTypeSignature();
-		if (!ParseBaseTypeSignature(Parser, MemberType))
-		{
-			Parser_Error(Parser, NextToken->BufferLocation, "Expected type declaration");
-			goto PARSE_FAIL;
-		}
-
-		struct AST_Node* SubStructNode = NULL; // Cache any sub struct / enum created so it can be selectively left or not left inside the structure.
-
-		// Recursively parse a sub-structure / enum definition if the member type is structured or an enum.
-		if (MemberType->Flags & TYPE_IS_STRUCTURED)
-		{
-			SubStructNode = ParseObject_Struct_Def(Parser);
-			if (SubStructNode != NULL)
-			{
-				SubStructNode->Obj.TypeSignature = MemberType;
-				SubStructNode->Obj.Name = String_Copy_ANSI(MemberType->TypeName);
-				SubStructNode->Obj.Struct.IsUnion = (MemberType->Flags & TYPE_IS_ENUM_OR_UNION) != 0;
-			}
-		}
-		else if (MemberType->Flags & TYPE_IS_ENUM_OR_UNION)
-		{
-			struct AST_Node* EnumNode = ParseObject_Enum_Def(Parser);
-			if (EnumNode != NULL)
-			{
-				EnumNode->Obj.TypeSignature = MemberType;
-				EnumNode->Obj.Name = String_Copy_ANSI(MemberType->TypeName);
-
-				// Push directly to parser as a root node (enums always exist at the top level).
-				Vector_PushPtr(Parser->RootNodes, &EnumNode);
-			}
-		}
-	
-		NextToken = Parser_PeekToken(Parser);
-		if (NextToken == NULL) goto PARSE_FAIL_EOF;
-
-		ui8 ParsedVarObject = 0;
-
-		// Parse objects using the member type.
-		while (!Token_IsSymbol(NextToken, SYMBOL_SEMICOLON))
-		{
-			struct AST_Node* NextMember = ParseObject_VarFunc(Parser, MemberType, 0, 0, 1);
-			if (NextMember == NULL)
-			{
-				Parser_Error(Parser, NextToken->BufferLocation, "Expected ';' token.");
-				goto PARSE_FAIL;
-			}
-
-			if (NextMember->Type == AST_NODE_OBJ_FUNC)
-			{
-				Parser_Error(Parser, NextToken->BufferLocation, "Functions are not allowed inside structs / unions.");
-				goto PARSE_FAIL;
-			}
-
-			ParsedVarObject = 1;
-			Vector_Push(StructNode->Obj.Struct.Members, struct AST_Node*, NextMember);
-
-			NextToken = Parser_PeekToken(Parser);
-			if (NextToken == NULL) goto PARSE_FAIL_EOF;
-
-			if (Token_IsSymbol(NextToken, SYMBOL_OP_COMMA))
-			{
-				Parser_ConsumeToken(Parser); // Consume ','.
-				NextToken = Parser_PeekToken(Parser);
-			}
-		}
-
-		Parser_ConsumeToken(Parser); // Consume ';'.
-
-		NextToken = Parser_PeekToken(Parser);
-		if (NextToken == NULL) goto PARSE_FAIL_EOF;
-
-		// In the case where a sub-structure was declared without following sub-objects,
-		// then the whole sub-structure is effectively appended to this one, sharing the sub's members.
-		if (!ParsedVarObject && SubStructNode != NULL)
-		{
-			Vector_Push(StructNode->Obj.Struct.Members, struct AST_Node*, SubStructNode);
-		}
-		// ... Otherwise add the substructure directly to the root nodes of the Parser process output.
-		else if (SubStructNode != NULL)
-		{
-			Vector_PushPtr(Parser->RootNodes, &SubStructNode);
-		}
+		goto PARSE_FAIL;
 	}
 
-	Parser_ConsumeToken(Parser); // Consume '}'
 	return StructNode;
 }
 
 // Attempts the parsing process for a single object, either a variable or a function.
-// The passed in Type Signature allocates deep copies of itself for each produced object.
+// The passed in Type Signature creates deep copies of itself for each produced object.
 // If AllowEmpty is set, the function will be able to return an empty declarator that's just a wrapper for the given type.
-struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSignature* TypeSignature, ui8 AllowEmpty, ui8 AllowInitializer, ui8 AllowBitCount)
+// Returns the root node for the parsed object. The node itself and its entire sub-tree are placed in the provided memory.
+struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct MemArena* TargetMemory, 
+	struct TypeBase* TypeSignature,
+	ui8 AllowEmpty, ui8 AllowInitializer, ui8 AllowBitCount)
 {
 	ASSERT(TypeSignature != NULL);
 
 	int TokenStartIndex = Parser->TokenIndex;
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
+
 	struct Token* NextToken = Parser_PeekToken(Parser);
 	struct AST_Node* ObjNode = NULL;
 	if (NextToken == NULL)
@@ -210,14 +104,14 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF.");
 	PARSE_FAIL:
 		Parser->TokenIndex = TokenStartIndex;
-		if (ObjNode != NULL) FreeASTNode(ObjNode);
+		MemArena_Free(&Memory);
 		return 0;
 	}
 
 	// Initialize new object with a default type of Var.
-	ObjNode = AllocASTNode(AST_NODE_OBJ_VAR);
+	ObjNode = AllocASTNode(&Memory, AST_NODE_OBJ_VAR);
 	ObjNode->BufferLocation = NextToken->BufferLocation;
-	ObjNode->Obj.TypeSignature = AllocTypeSignatureCopy(TypeSignature);
+	ObjNode->Obj.TypeData = *TypeSignature;
 
 	// Check entry conditions: All non-empty declarators have to start with pointer levels,
 	// an identifier or an opening parenthesis (function or function pointer).
@@ -234,8 +128,8 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 
 	while (Token_IsSymbol(NextToken, SYMBOL_OP_AMB_STAR))
 	{
-		ObjNode->Obj.TypeSignature->PointerLevel++;
-		ObjNode->Obj.TypeSignature->Size = POINTER_SIZE;
+		ObjNode->Obj.TypeData.PointerLevel++;
+		ObjNode->Obj.TypeData.Size = POINTER_SIZE;
 
 		Parser_ConsumeToken(Parser);
 		NextToken = Parser_PeekToken(Parser);
@@ -252,18 +146,16 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 		NextToken = Parser_PeekToken(Parser);
 		if (NextToken == NULL) goto PARSE_FAIL_EOF;
 
-		ObjNode->Obj.TypeSignature->IsFunctionPointer = 1;
-
 		while (Token_IsSymbol(NextToken, SYMBOL_OP_AMB_STAR) || Token_IsSymbol(NextToken, SYMBOL_OP_DEREF))
 		{
-			ObjNode->Obj.TypeSignature->FuncPtr.PointerLevel++;
+			ObjNode->Obj.Func.FuncPointerLevels++;
 			Parser_ConsumeToken(Parser);
 			NextToken = Parser_PeekToken(Parser);
 			if (NextToken == NULL) goto PARSE_FAIL_EOF;
 		}	
 		
 		// Handle special case - pre-check for identifier if no stars were found. If no identifier is found either, then skip straight to parsing parameters.
-		if (ObjNode->Obj.TypeSignature->FuncPtr.PointerLevel == 0
+		if (ObjNode->Obj.Func.FuncPointerLevels == 0
 			&& NextToken->Type != TOKEN_IDENTIFIER)
 		{
 			// No star characters and no identifier = skip to parameters.
@@ -300,12 +192,12 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 		// ObjNode is a non-function-pointer variable.
 
 		// Check that we weren't expecting a function pointer, and that the declarator doesn't end up being linked to a void type.
-		if (ObjNode->Obj.TypeSignature->IsFunctionPointer)
+		if (ObjNode->Obj.Func.FuncPointerLevels > 0)
 		{
 			Parser_Error(Parser, NextToken->BufferLocation, "Expected '(' token.");
 			goto PARSE_FAIL;
 		}
-		if (ObjNode->Obj.TypeSignature->Type == DATATYPE_VOID && ObjNode->Obj.TypeSignature->PointerLevel == 0)
+		if (ObjNode->Obj.TypeData.Type == DATATYPE_VOID && ObjNode->Obj.TypeData.PointerLevel == 0)
 		{
 			Parser_Error(Parser, NextToken->BufferLocation, "Invalid type specifier.");
 			goto PARSE_FAIL;
@@ -321,24 +213,23 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 		// Start recursively parsing datatype + declarator pairs as parameters.
 
 	FUNC_PARAMS_PARSING:
-		ObjNode->Type = ObjNode->Obj.TypeSignature->FuncPtr.PointerLevel > 0 ? AST_NODE_OBJ_VAR : AST_NODE_OBJ_FUNC;
+		ObjNode->Type = ObjNode->Obj.Func.FuncPointerLevels > 0 ? AST_NODE_OBJ_VAR : AST_NODE_OBJ_FUNC;
 
-		struct Vector Params = Vector_Create(struct AST_Node*, 0);
+		struct AST_Node* ParamObj = NULL;
 
 		NextToken = Parser_PeekToken(Parser);
 		if (NextToken == NULL) goto PARSE_FAIL_EOF;
 		while (!Token_IsSymbol(NextToken, SYMBOL_PARENTHESIS_CLOSE))
 		{
-			struct TypeSignature* ParamDatatype = AllocTypeSignature();
-			if (!ParseBaseTypeSignature(Parser, ParamDatatype))
+			struct TypeBase ParamDatatype = { 0 };
+			if (!ParseBaseTypeSignature(Parser, &ParamDatatype))
 			{
 				// This isn't a function / function ptr declarator. It may be a function call so do not error out.
-				FreeTypeSignature(ParamDatatype);
 				goto PARSE_FAIL;
 			}
 
-			struct AST_Node* ParamObj = ParseObject_VarFunc(Parser, ParamDatatype, 1, 0, 0);
-			if (ParamObj == NULL)
+			struct AST_Node* NextParamObj = ParseObjectDeclarationStatementNode(Parser, &Memory, ObjNode->Obj.IsTypedef, &ParamDatatype, SYMBOL_OP_COMMA);
+			if (NextParamObj == NULL)
 			{
 				if (Parser->HasError) goto PARSE_FAIL;
 				break;
@@ -346,30 +237,23 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 
 			// Any function is automatically given a pointer level and turned into a variable,
 			// meaning int foo(int) becomes equivalent to int (*foo)(int) in this specific context.
-			if (ParamObj->Type == AST_NODE_OBJ_FUNC)
+			if (NextParamObj->Type == AST_NODE_OBJ_FUNC)
 			{
-				ParamObj->Type = AST_NODE_OBJ_VAR;
-				
-				ParamObj->Obj.TypeSignature->IsFunctionPointer = 1;
-				ParamObj->Obj.TypeSignature->FuncPtr.PointerLevel = 1;
-
-				// Extract parameter objects from the function and turn them into function pointer param types.
-				for (int ParamIndex = 0; ParamObj->Obj.Func.Params.Size; ParamIndex++)
-				{
-					// For each param, move the type signature out and into the ParamObj's type signature's function pointer params vector.
-					struct AST_Node* SubParamObj = Vector_GetValueAt(ParamObj->Obj.Func.Params, struct AST_Node*, ParamIndex);
-					ASSERT(SubParamObj != NULL);
-					ASSERT(SubParamObj->Obj.TypeSignature != NULL);
-
-					Vector_Push(SubParamObj->Obj.TypeSignature->FuncPtr.ParamTypes, struct TypeSignature*, SubParamObj->Obj.TypeSignature);
-					SubParamObj->Obj.TypeSignature = NULL;
-				}
-
-				// Discard param objects.
-				FreeASTNodeVector(&ParamObj->Obj.Func.Params);
+				NextParamObj->Type = AST_NODE_OBJ_VAR;
+				NextParamObj->Obj.Func.FuncPointerLevels = 1;
 			}
 
-			Vector_Push(Params, struct AST_Node*, ParamObj);
+			// Link to params chain and continue.
+			if (ParamObj != NULL)
+			{
+				ParamObj->Statement.Next = NextParamObj;
+			}
+			else
+			{
+				ObjNode->Obj.Func.FirstParam = NextParamObj;
+			}
+			
+			ParamObj = NextParamObj;
 
 			// Consume comma character and continue.
 			NextToken = Parser_PeekToken(Parser);
@@ -379,27 +263,6 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 				NextToken = Parser_PeekToken(Parser);
 				if (NextToken == NULL) goto PARSE_FAIL_EOF;
 			}
-		}
-
-		if (ObjNode->Type == AST_NODE_OBJ_FUNC)
-		{
-			ObjNode->Obj.Func.Params = Params;
-		}
-		else
-		{
-			// Extract parameter type signatures to being parameters of the function pointer,
-			// and discard the objects themselves.
-
-			ObjNode->Obj.TypeSignature->FuncPtr.ParamTypes = Vector_Create(struct TypeSignature, 0);
-
-			for (int ParamIndex = 0; ParamIndex < Params.Size; ParamIndex++)
-			{
-				struct AST_Node* ParamObj = Vector_GetValueAt(Params, struct AST_Node*, ParamIndex);
-				Vector_Push(ObjNode->Obj.TypeSignature->FuncPtr.ParamTypes, struct TypeSignature*, ParamObj->Obj.TypeSignature);
-				ParamObj->Obj.TypeSignature = NULL;
-			}
-
-			FreeASTNodeVector(&Params);
 		}
 
 		// Consume closing parenthesis.
@@ -420,20 +283,22 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 		// If any array sizes are provided, disallow bit count assignment.
 		AllowBitCount = 0;
 
-		ObjNode->Obj.Var.ArraySizes = Vector_Create(struct Expression*, 0);
+		// Handle chained array sizes by continuing to parse and manually link together array access expressions one by one.
+		// The final shape of the array sizes is the final access being the root, its right operand the size, and left operand
+		// the "previous" size.
 		while (Token_IsSymbol(NextToken, SYMBOL_BRACKET_OPEN))
 		{
-			struct Expression* ArrayExpressionNode = ParseExpressionable_ArrayAccess(Parser);
+			struct Expression* ArrayExpressionNode = ParseExpressionable_ArrayAccess(Parser, &Memory);
 			if (ArrayExpressionNode == NULL || Parser->HasError)
 			{
 				Parser_Error(Parser, NextToken->BufferLocation, "Failed to parse array size declaration expression.");
 				goto PARSE_FAIL;
 			}
 
-			// The node's right operand is the size we're looking for. Take it away from the array expression node and discard the latter.
-			Vector_Push(ObjNode->Obj.Var.ArraySizes, struct Expression*, ArrayExpressionNode->Op.RightOperand);
-			ArrayExpressionNode->Op.RightOperand = NULL;
-			FreeExpression(ArrayExpressionNode);
+			// Assign previously parsed array access expression as the new expression's left operand, then set the new expression
+			// as the root.
+			ArrayExpressionNode->Op.LeftOperand = ObjNode->Obj.Var.ArraySizes;
+			ObjNode->Obj.Var.ArraySizes = ArrayExpressionNode;
 
 			NextToken = Parser_PeekToken(Parser);
 			if (NextToken == NULL) goto PARSE_FAIL_EOF;
@@ -464,44 +329,22 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 			Parser_ConsumeToken(Parser); // Consume '{'.
 
 			ObjNode->Obj.Var.InitIsInitializerList = 1;
-			ObjNode->Obj.Var.Initializer.List = Vector_Create(struct Expression*, 1);
 
-			for(;;)
+			ObjNode->Obj.Var.InitExpression = ParseRootExpression(Parser, &Memory, 0);
+			if (ObjNode->Obj.Var.InitExpression == NULL 
+				|| ObjNode->Obj.Var.InitExpression->Type == EXP_NOP ||
+				Parser->HasError)
 			{
-				struct Expression* NextExpression = ParseRootExpression(Parser, 1, 0);
-				if (NextExpression == NULL || NextExpression->Type == EXP_NOP ||
-					Parser->HasError)
-				{
-					Parser_Error(Parser, NextToken->BufferLocation, "Expected expression.");
-					goto PARSE_FAIL;
-				}
-
-				NextToken = Parser_ConsumeToken(Parser); // Consume whatever ended the expression.
-				if (NextToken == NULL) goto PARSE_FAIL_EOF;
-
-				if (Token_IsSymbol(NextToken, SYMBOL_OP_COMMA))
-				{
-					Vector_Push(ObjNode->Obj.Var.Initializer.List, struct Expression*, NextExpression);
-					continue;
-				}
-
-				if (Token_IsSymbol(NextToken, SYMBOL_BRACE_CLOSE))
-				{
-					break;
-				}
-
-				Parser_Error(Parser, NextToken->BufferLocation, "Expected '}' token.");
+				Parser_Error(Parser, NextToken->BufferLocation, "Expected expression.");
 				goto PARSE_FAIL;
 			}
-		}
-		else
-		{
-			// Parse an expression initalizer.
-			ObjNode->Obj.Var.InitIsInitializerList = 0;
-			ObjNode->Obj.Var.Initializer.Expression = ParseRootExpression(Parser, 1, 0);
-			if (ObjNode->Obj.Var.Initializer.Expression == NULL || ObjNode->Obj.Var.Initializer.Expression->Type == EXP_NOP)
+
+			NextToken = Parser_ConsumeToken(Parser); // Consume whatever ended the expression.
+			if (NextToken == NULL) goto PARSE_FAIL_EOF;
+
+			if (!Token_IsSymbol(NextToken, SYMBOL_BRACE_CLOSE))
 			{
-				Parser_Error(Parser, NextToken->BufferLocation, "Expected initializer expression.");
+				Parser_Error(Parser, NextToken->BufferLocation, "Expected '}' token.");
 				goto PARSE_FAIL;
 			}
 		}
@@ -515,7 +358,7 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 			goto PARSE_FAIL;
 		}
 
-		ObjNode->Obj.Func.StatementsBlock = ParseBlockStatementNode(Parser);
+		ObjNode->Obj.Func.StatementsBlock = ParseBlockStatementNode(Parser, &Memory);
 		if (Parser->HasError || ObjNode->Obj.Func.StatementsBlock == NULL)
 		{
 			Parser_Error(Parser, NextToken->BufferLocation, "Error parsing function definition.");
@@ -535,8 +378,8 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 
 		// Parse an expression initializer.
 		ObjNode->Obj.Var.InitIsInitializerList = 0;
-		ObjNode->Obj.Var.Initializer.Expression = ParseRootExpression(Parser, 0, 0);
-		if (Parser->HasError || ObjNode->Obj.Var.Initializer.Expression == NULL)
+		ObjNode->Obj.Var.InitExpression = ParseRootExpression(Parser, 0, 0);
+		if (Parser->HasError || ObjNode->Obj.Var.InitExpression == NULL)
 		{
 			Parser_Error(Parser, NextToken->BufferLocation, "Error parsing bit count assignment expression.");
 			goto PARSE_FAIL;
@@ -546,10 +389,13 @@ struct AST_Node* ParseObject_VarFunc(struct ParserProcess* Parser, struct TypeSi
 	return ObjNode;
 }
 
-ui8 ParseNextObjects(struct ParserProcess* Parser, ui8 IsTypedef, struct TypeSignature* BaseType, struct Vector* OutObjects)
+struct AST_Node* ParseNextObject(struct ParserProcess* Parser, struct MemArena* TargetMemory, ui8 IsTypedef, struct TypeBase* BaseType)
 {
 	int TokenStartIndex = Parser->TokenIndex;
 	struct Token* NextToken = Parser_PeekToken(Parser);
+
+	struct MemArena Memory = MemArena_CreateChild(TargetMemory, sizeof(struct AST_Node));
+
 	struct AST_Node* ObjNode = NULL;
 	if (NextToken == NULL)
 	{
@@ -557,30 +403,32 @@ ui8 ParseNextObjects(struct ParserProcess* Parser, ui8 IsTypedef, struct TypeSig
 		Parser_Error(Parser, Parser_GetLastTokenBufferLoc(Parser), "Unexpected EOF.");
 	PARSE_FAIL:
 		Parser->TokenIndex = TokenStartIndex;
-		if (ObjNode != NULL) FreeASTNode(ObjNode);
-		return 0;
+		MemArena_Free(&Memory);
+		return NULL;
 	}
 
 	// If the parsed datatype is structured or an enum, first attempt to parse a definition for it.
 	if (BaseType->Flags & TYPE_IS_STRUCTURED)
 	{
-		struct AST_Node* StructNode = ParseObject_Struct_Def(Parser);
+		struct AST_Node* StructNode = ParseObject_Struct_Def(Parser, &Memory);
 		if (StructNode != NULL)
 		{
-			StructNode->Obj.TypeSignature = BaseType;
+			StructNode->Obj.TypeData = *BaseType;
 			StructNode->Obj.Struct.IsUnion = (BaseType->Flags & TYPE_IS_ENUM_OR_UNION) > 0;
 			StructNode->Obj.Name = String_Copy_ANSI(BaseType->TypeName);
-			Vector_PushPtr(OutObjects, &StructNode);
+
+			ObjNode = StructNode; // Make the struct the main return product in case no objects are declared inline with it.
 		}
 	}
 	else if (BaseType->Flags & TYPE_IS_ENUM_OR_UNION)
 	{
-		struct AST_Node* EnumNode = ParseObject_Enum_Def(Parser);
+		struct AST_Node* EnumNode = ParseObject_Enum_Def(Parser, &Memory);
 		if (EnumNode != NULL)
 		{
-			EnumNode->Obj.TypeSignature = BaseType;
+			EnumNode->Obj.TypeData = *BaseType;
 			EnumNode->Obj.Name = String_Copy_ANSI(BaseType->TypeName);
-			Vector_PushPtr(OutObjects, &EnumNode);
+
+			ObjNode = EnumNode; // Make the enum the main return product in case no objects are declared inline with it.
 		}
 	}
 
@@ -599,54 +447,51 @@ ui8 ParseNextObjects(struct ParserProcess* Parser, ui8 IsTypedef, struct TypeSig
 		}
 
 		Parser_ConsumeToken(Parser); // Consume ';'.
-		return 1;
+		return ObjNode;
 	}
 
-	// Loop on the creation and pushing of new variable or function objects until a semicolon or a function definition NOT followed by a comma is encountered.
-	while (!Token_IsSymbol(NextToken, SYMBOL_SEMICOLON))
+	NextToken = Parser_PeekToken(Parser);
+	if (NextToken == NULL) goto PARSE_FAIL_EOF;
+
+	ObjNode = ParseObject_VarFunc(Parser, &Memory, BaseType, 0, !IsTypedef, 0);
+	if (ObjNode == NULL)
 	{
-		NextToken = Parser_PeekToken(Parser);
-		if (NextToken == NULL) goto PARSE_FAIL_EOF;
+		// Emit error if this isn't the first object we're parsing here.
+		if (Parser->HasError || Memory.Size_Allocated > 0)
+			Parser_Error(Parser, NextToken->BufferLocation, "Failed to parse object.");
+		goto PARSE_FAIL;
+	}
 
-		ObjNode = ParseObject_VarFunc(Parser, BaseType, 0, !IsTypedef, 0);
-		if (ObjNode == NULL)
-		{
-			// Emit error if this isn't the first object we're parsing here.
-			if (Parser->HasError || OutObjects->Size > 0)
-				Parser_Error(Parser, NextToken->BufferLocation, "Failed to parse object.");
-			goto PARSE_FAIL;
-		}
+	ObjNode->Obj.IsTypedef = IsTypedef;
 
-		ObjNode->Obj.IsTypedef = IsTypedef;
+	NextToken = Parser_PeekToken(Parser);
 
-		Vector_PushPtr(OutObjects, &ObjNode);
-
-		NextToken = Parser_PeekToken(Parser);
-
-		if (NextToken != NULL && Token_IsSymbol(NextToken, SYMBOL_OP_COMMA))
-		{
-			Parser_ConsumeToken(Parser); // Consume ','.
-			continue;
-		}
-
-		if (NextToken != NULL && Token_IsSymbol(NextToken, SYMBOL_SEMICOLON))
-		{
-			Parser_ConsumeToken(Parser); // Consume ';'.
-			break;
-		}
-
-		// If we just parsed a function with a definition, then we can break as we didn't encounter a comma making us continue.
-		if (ObjNode->Type == AST_NODE_OBJ_FUNC 
-			&& ObjNode->Obj.Func.StatementsBlock != NULL)
-			break;
-
-		// Otherwise it's an error.
-		if (NextToken == NULL) goto PARSE_FAIL_EOF;
-
+	if (NextToken != NULL && Token_IsSymbol(NextToken, SYMBOL_OP_COMMA))
+	{
+		Parser_ConsumeToken(Parser); // Consume ','.
+	}
+	else if (NextToken != NULL && Token_IsSymbol(NextToken, SYMBOL_SEMICOLON))
+	{
+		Parser_ConsumeToken(Parser); // Consume ';'.
+	}
+	else if (NextToken != NULL && Token_IsSymbol(NextToken, SYMBOL_PARENTHESIS_CLOSE))
+	{
+		// Continue without consuming the closing parenthesis.
+		// This is because although we always should stop when encountering this symbol, in some cases it's expected while in others
+		// it's an error, and we need to let whatever called this decide.
+	}
+	// If we just parsed a function with a definition, then the closing bracket came with it.
+	else if (ObjNode->Type == AST_NODE_OBJ_FUNC
+		&& ObjNode->Obj.Func.StatementsBlock != NULL)
+	{ }
+	// Otherwise it's an error.
+	else if (NextToken == NULL) goto PARSE_FAIL_EOF;
+	else
+	{
 		Parser_Error(Parser, NextToken->BufferLocation, "Expected ';' token.");
 		goto PARSE_FAIL;
 	}
 	
-	return 1;
+	return ObjNode;
 }
 
